@@ -101,7 +101,7 @@ impl Target {
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::HdrOutput => Some("off"),
-            Target::HdrPaperWhite => Some("150 nits"),
+            Target::HdrPaperWhite => Some("Windows' SDR brightness, else 203 nits"),
             Target::HdrPeakNits => Some("the display's own"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
