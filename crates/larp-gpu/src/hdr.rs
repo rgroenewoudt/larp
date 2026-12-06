@@ -5,7 +5,7 @@
 //! Ported from Darner (`host/hdr.rs`, GPL-3.0-or-later).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
@@ -53,6 +53,14 @@ mod tests {
 /// Whether the swap chain is currently presenting in HDR10 (PQ / BT.2020).
 pub fn hdr_active() -> bool {
     HDR_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// The colour space of the scene plane of the title's last present
+/// (`crate::queue`), a `DXGI_COLOR_SPACE_TYPE`.
+static PLANE_COLOR_SPACE: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn set_plane_color_space(color_space: u32) {
+    PLANE_COLOR_SPACE.store(color_space, Ordering::Relaxed);
 }
 
 /// SDR UI paper white brightness in nits on an HDR10 output (`LARP_HDR_PAPER_WHITE`, 80..=500, default 150).
