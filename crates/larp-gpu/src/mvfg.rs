@@ -62,6 +62,7 @@ const PASSES: usize = 8;
 const F_DEPTH_INVERTED: u32 = 1;
 const F_HDR: u32 = 2;
 const F_SHOW_B: u32 = 4;
+const F_PQ: u32 = 512;
 
 /// The rules turned off for comparing, as the shader's flag bits: `LARP_MVFG_OFF`, names separated by commas
 /// (nogap, noedge, noshade, nocore, noboth, nofringe), and `mvflip` for vectors that point the other way.
@@ -439,6 +440,8 @@ impl Context {
         }
         if read_format(f.format) == DXGI_FORMAT_R16G16B16A16_FLOAT {
             flags |= F_HDR;
+        } else if crate::hdr::pq_picture(read_format(f.format)) {
+            flags |= F_PQ;
         }
         if show_b {
             flags |= F_SHOW_B;
@@ -619,6 +622,8 @@ pub(crate) fn interface(
     let mut flags = 0;
     if read_format(format) == DXGI_FORMAT_R16G16B16A16_FLOAT {
         flags |= F_HDR;
+    } else if crate::hdr::pq_picture(read_format(format)) {
+        flags |= F_PQ;
     }
     let constants = Constants { osz: size, flags, ..Default::default() };
     // One table a frame: t0 the picture, t1 the one without the interface, u9 the frame; the pass reads no other.

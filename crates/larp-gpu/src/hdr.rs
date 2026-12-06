@@ -282,6 +282,12 @@ fn pq_refused() -> bool {
     PQ_REFUSED.load(Ordering::Relaxed)
 }
 
+/// Whether a picture of `format` is in HDR10 (PQ): a 10-bit picture while
+/// the swap chain shows HDR10.
+pub(crate) fn pq_picture(format: DXGI_FORMAT) -> bool {
+    format == DXGI_FORMAT_R10G10B10A2_UNORM && hdr_active()
+}
+
 /// What the title is told for `XDisplayTryEnableHdrMode`: the display's
 /// luminance ([`display_info`]) while HDR can be shown, `None` once the
 /// swap chain refused HDR10.
