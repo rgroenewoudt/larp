@@ -21,7 +21,7 @@
 //! class, so other users of these classes pass through them: only
 //! Spatial Audio objects are scaled.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -33,6 +33,8 @@ use windows_sys::Win32::System::Memory::{
 };
 
 type Hresult = i32;
+
+const E_FAIL: Hresult = 0x8000_4005_u32 as i32;
 
 /// Peaks are kept below this, -1 dBFS.
 const CEILING: f32 = 0.891;
@@ -85,8 +87,12 @@ fn preset() -> Option<Preset> {
     *PRESET.get_or_init(|| {
         let text = std::env::var("LARP_LOUDNESS_EQ").ok()?;
         let preset = parse_preset(&text);
-        if preset.is_err() {
-            tracing::warn!(value = %text, "LARP_LOUDNESS_EQ: expected low, medium or high");
+        match preset {
+            Ok(Some(preset)) => tracing::info!(?preset, "loudness eq asked for"),
+            Ok(None) => {}
+            Err(()) => {
+                tracing::warn!(value = %text, "LARP_LOUDNESS_EQ: expected low, medium or high")
+            }
         }
         preset.ok().flatten()
     })
@@ -109,10 +115,12 @@ fn parse_preset(text: &str) -> Result<Option<Preset>, ()> {
 /// What a title import of `name`, bound to the host's `address`, is bound
 /// to instead.
 pub(crate) fn import(name: &str, address: usize) -> usize {
-    if name != "CoCreateInstance" || preset().is_none() {
+    if preset().is_none() || name != "CoCreateInstance" {
         return address;
     }
-    if *REAL_CO_CREATE_INSTANCE.get_or_init(|| address) != address {
+    if REAL_CO_CREATE_INSTANCE.set(address).is_ok() {
+        tracing::info!("loudness eq: the title's CoCreateInstance is hooked");
+    } else if REAL_CO_CREATE_INSTANCE.get() != Some(&address) {
         return address;
     }
     co_create_instance as *const () as usize
@@ -182,18 +190,23 @@ impl Hook {
         }
     }
 
-    /// The host's function behind our hook in `this`'s vtable.
+    /// The host's function behind our hook in `this`'s vtable, `None` for
+    /// a vtable this hook was not installed in.
     ///
     /// # Safety
     /// `this` is a live COM object.
-    unsafe fn original(&self, this: *mut c_void) -> usize {
+    unsafe fn original(&self, this: *mut c_void) -> Option<usize> {
         // SAFETY: as the caller says.
         let vtable = unsafe { *this.cast::<usize>() };
         let all = self.0.read().unwrap_or_else(|e| e.into_inner());
-        all.iter()
-            .find(|&&(v, _)| v == vtable)
-            .map(|&(_, o)| o)
-            .expect("hooked vtable")
+        let original = all.iter().find(|&&(v, _)| v == vtable).map(|&(_, o)| o);
+        if original.is_none() {
+            tracing::error!(
+                vtable,
+                "loudness eq: a hook was reached through a vtable it does not know"
+            );
+        }
+        original
     }
 }
 
@@ -246,10 +259,10 @@ static OBJECT_BUFFER_HOOK: Hook = Hook::new();
 static STREAMS: Mutex<Vec<(usize, Arc<Mutex<Leveler>>)>> = Mutex::new(Vec::new());
 
 thread_local! {
-    /// The stream of [`STREAMS`] this thread is updating, 0 for none.
-    static UPDATING: Cell<usize> = const { Cell::new(0) };
-    /// The buffers handed out since this thread's update began.
-    static PENDING: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
+    /// The updates this thread has begun and not ended, the latest last:
+    /// each stream with the buffers handed out for it. A buffer belongs to
+    /// the latest update, so an update nested in another keeps its own.
+    static UPDATES: RefCell<Vec<(usize, Vec<(usize, usize)>)>> = const { RefCell::new(Vec::new()) };
 }
 
 fn leveler_of(stream: usize) -> Option<Arc<Mutex<Leveler>>> {
@@ -299,7 +312,7 @@ impl Level {
     }
 }
 
-/// Reports the level once a second, as a warning when samples went over.
+/// Reports the level once a second, at debug level.
 struct Meter {
     level: Level,
     since: Instant,
@@ -324,17 +337,7 @@ impl Meter {
             samples,
         } = self.level;
         let peak_db = 20.0 * peak.max(1e-6).log10();
-        if over > 0 {
-            tracing::warn!(
-                peak_db,
-                gain_db,
-                over,
-                samples,
-                "loudness eq: samples over full scale"
-            );
-        } else {
-            tracing::debug!(peak_db, gain_db, samples, "loudness eq: level");
-        }
+        tracing::debug!(peak_db, gain_db, over, samples, "loudness eq: level");
         *self = Meter::new();
     }
 }
@@ -484,6 +487,7 @@ unsafe fn hook_devices(enumerator: *mut c_void) {
     let mut device = std::ptr::null_mut();
     // SAFETY: as above; `device` takes the endpoint.
     if unsafe { get(enumerator, E_RENDER, E_CONSOLE, &mut device) } < 0 || device.is_null() {
+        tracing::warn!("loudness eq: no default audio endpoint to hook");
         return;
     }
     // SAFETY: a live `IMMDevice`, released after.
@@ -511,7 +515,11 @@ unsafe extern "system" fn device_activate(
         *mut *mut c_void,
     ) -> Hresult;
     // SAFETY: called through the vtable we hooked.
-    let real: Real = unsafe { std::mem::transmute(DEVICE_ACTIVATE_HOOK.original(this)) };
+    let Some(real) = (unsafe { DEVICE_ACTIVATE_HOOK.original(this) }) else {
+        return E_FAIL;
+    };
+    // SAFETY: the host's function of this slot.
+    let real: Real = unsafe { std::mem::transmute(real) };
     // SAFETY: the caller's own arguments.
     let hr = unsafe { real(this, iid, context, params, out) };
     // SAFETY: on success `out` holds an object of interface `iid`.
@@ -538,7 +546,11 @@ unsafe extern "system" fn client_activate_stream(
         *mut *mut c_void,
     ) -> Hresult;
     // SAFETY: called through the vtable we hooked.
-    let real: Real = unsafe { std::mem::transmute(CLIENT_STREAM_HOOK.original(this)) };
+    let Some(real) = (unsafe { CLIENT_STREAM_HOOK.original(this) }) else {
+        return E_FAIL;
+    };
+    // SAFETY: the host's function of this slot.
+    let real: Real = unsafe { std::mem::transmute(real) };
     // SAFETY: the caller's own arguments.
     let hr = unsafe { real(this, params, iid, out) };
     // SAFETY: on success `out` holds an object of interface `iid`; `params`
@@ -585,7 +597,11 @@ unsafe extern "system" fn stream_activate_object(
 ) -> Hresult {
     type Real = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> Hresult;
     // SAFETY: called through the vtable we hooked.
-    let real: Real = unsafe { std::mem::transmute(STREAM_OBJECT_HOOK.original(this)) };
+    let Some(real) = (unsafe { STREAM_OBJECT_HOOK.original(this) }) else {
+        return E_FAIL;
+    };
+    // SAFETY: the host's function of this slot.
+    let real: Real = unsafe { std::mem::transmute(real) };
     // SAFETY: the caller's own arguments.
     let hr = unsafe { real(this, kind, out) };
     // SAFETY: on success `out` holds an `ISpatialAudioObject`.
@@ -605,16 +621,21 @@ unsafe extern "system" fn object_get_buffer(
 ) -> Hresult {
     type Real = unsafe extern "system" fn(*mut c_void, *mut *mut u8, *mut u32) -> Hresult;
     // SAFETY: called through the vtable we hooked.
-    let real: Real = unsafe { std::mem::transmute(OBJECT_BUFFER_HOOK.original(this)) };
+    let Some(real) = (unsafe { OBJECT_BUFFER_HOOK.original(this) }) else {
+        return E_FAIL;
+    };
+    // SAFETY: the host's function of this slot.
+    let real: Real = unsafe { std::mem::transmute(real) };
     // SAFETY: the caller's own arguments.
     let hr = unsafe { real(this, buffer, bytes) };
     if hr >= 0 && !buffer.is_null() && !bytes.is_null() {
         // SAFETY: on success both hold the object's buffer for this update.
         let (at, len) = unsafe { (*buffer as usize, *bytes as usize) };
-        if at != 0 && UPDATING.with(Cell::get) != 0 {
-            PENDING.with(|p| {
-                let mut pending = p.borrow_mut();
-                if !pending.iter().any(|&(a, _)| a == at) {
+        if at != 0 {
+            UPDATES.with(|u| {
+                if let Some((_, pending)) = u.borrow_mut().last_mut()
+                    && !pending.iter().any(|&(a, _)| a == at)
+                {
                     pending.push((at, len));
                 }
             });
@@ -630,31 +651,43 @@ unsafe extern "system" fn stream_begin_updating(
 ) -> Hresult {
     type Real = unsafe extern "system" fn(*mut c_void, *mut u32, *mut u32) -> Hresult;
     // SAFETY: called through the vtable we hooked.
-    let real: Real = unsafe { std::mem::transmute(STREAM_BEGIN_HOOK.original(this)) };
+    let Some(real) = (unsafe { STREAM_BEGIN_HOOK.original(this) }) else {
+        return E_FAIL;
+    };
+    // SAFETY: the host's function of this slot.
+    let real: Real = unsafe { std::mem::transmute(real) };
     // SAFETY: the caller's own arguments.
     let hr = unsafe { real(this, dynamic, frames) };
-    PENDING.with(|p| p.borrow_mut().clear());
-    let ours = hr >= 0 && leveler_of(this as usize).is_some();
-    UPDATING.with(|u| u.set(if ours { this as usize } else { 0 }));
+    UPDATES.with(|u| {
+        let mut updates = u.borrow_mut();
+        updates.retain(|&(s, _)| s != this as usize);
+        if hr >= 0 {
+            updates.push((this as usize, Vec::new()));
+        }
+    });
     hr
 }
 
 unsafe extern "system" fn stream_end_updating(this: *mut c_void) -> Hresult {
     type Real = unsafe extern "system" fn(*mut c_void) -> Hresult;
-    let updating = UPDATING.with(|u| u.replace(0));
-    PENDING.with(|p| {
-        let mut pending = p.borrow_mut();
-        if updating == this as usize
-            && let Some(leveler) = leveler_of(updating)
-        {
-            let mut leveler = leveler.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: buffers `GetBuffer` handed out for the update this call ends.
-            unsafe { leveler.update(&pending) };
-        }
-        pending.clear();
+    let pending = UPDATES.with(|u| {
+        let mut updates = u.borrow_mut();
+        let at = updates.iter().position(|&(s, _)| s == this as usize)?;
+        Some(updates.remove(at).1)
     });
+    if let Some(pending) = pending
+        && let Some(leveler) = leveler_of(this as usize)
+    {
+        let mut leveler = leveler.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: buffers `GetBuffer` handed out for the update this call ends.
+        unsafe { leveler.update(&pending) };
+    }
     // SAFETY: called through the vtable we hooked.
-    let real: Real = unsafe { std::mem::transmute(STREAM_END_HOOK.original(this)) };
+    let Some(real) = (unsafe { STREAM_END_HOOK.original(this) }) else {
+        return E_FAIL;
+    };
+    // SAFETY: the host's function of this slot.
+    let real: Real = unsafe { std::mem::transmute(real) };
     // SAFETY: the caller's own argument.
     unsafe { real(this) }
 }
@@ -662,7 +695,11 @@ unsafe extern "system" fn stream_end_updating(this: *mut c_void) -> Hresult {
 unsafe extern "system" fn stream_release(this: *mut c_void) -> u32 {
     type Real = unsafe extern "system" fn(*mut c_void) -> u32;
     // SAFETY: called through the vtable we hooked.
-    let real: Real = unsafe { std::mem::transmute(STREAM_RELEASE_HOOK.original(this)) };
+    let Some(real) = (unsafe { STREAM_RELEASE_HOOK.original(this) }) else {
+        return 0;
+    };
+    // SAFETY: the host's function of this slot.
+    let real: Real = unsafe { std::mem::transmute(real) };
     // SAFETY: the caller's own argument.
     let left = unsafe { real(this) };
     if left == 0 {
@@ -807,7 +844,7 @@ unsafe fn scale(sample: Sample, from: f32, to: f32, at: *mut u8, bytes: usize) -
                 let v = f32::from(*s) * gain(i);
                 meet(v / 32768.0);
                 // (`as` saturates.)
-                *s = v as i16;
+                *s = v.round() as i16;
             }
         }
         _ => {}
@@ -922,6 +959,11 @@ mod tests {
         let level = unsafe { scale(Sample::I16, 1.5, 1.5, at, n) };
         assert_eq!(i, [1500, -1500, i16::MAX, i16::MIN]);
         assert_eq!((level.over, level.samples), (2, 4));
+        let mut i = [3i16, -3];
+        let (at, n) = (i.as_mut_ptr().cast(), size_of_val(&i));
+        // SAFETY: as above.
+        unsafe { scale(Sample::I16, 1.5, 1.5, at, n) };
+        assert_eq!(i, [5, -5]);
         let mut ramp = [1.0f32; 4];
         let (at, n) = (ramp.as_mut_ptr().cast(), size_of_val(&ramp));
         // SAFETY: as above.
@@ -988,16 +1030,20 @@ mod tests {
         let mut object_vtable = Box::new([0usize; 4]);
         object_vtable[OBJECT_GET_BUFFER] = host_get_buffer as *const () as usize;
         let mut stream_object = stream_vtable.as_ptr() as usize;
+        let mut other_object = stream_vtable.as_ptr() as usize;
         let mut object_object = object_vtable.as_ptr() as usize;
         let stream = (&raw mut stream_object).cast::<c_void>();
+        let other = (&raw mut other_object).cast::<c_void>();
         let object = (&raw mut object_object).cast::<c_void>();
-        let mut l = leveler();
-        l.power = 1e-4;
-        l.gain_db = HIGH.max_boost_db;
-        STREAMS
-            .lock()
-            .unwrap()
-            .push((stream as usize, Arc::new(Mutex::new(l))));
+        for s in [stream, other] {
+            let mut l = leveler();
+            l.power = 1e-4;
+            l.gain_db = HIGH.max_boost_db;
+            STREAMS
+                .lock()
+                .unwrap()
+                .push((s as usize, Arc::new(Mutex::new(l))));
+        }
         let mut samples = [0.01f32; 4];
         HOST_BUFFER.store(samples.as_mut_ptr() as usize, Ordering::SeqCst);
         let (mut at, mut len) = (std::ptr::null_mut(), 0);
@@ -1035,10 +1081,26 @@ mod tests {
             stream_end_updating(stream);
             assert_eq!(samples, [0.01; 4]);
 
+            // An update of another stream nested in it: each scales its own.
+            samples = [0.01; 4];
+            let mut inner = [0.01f32; 4];
+            stream_begin_updating(stream, null, null);
+            stream_begin_updating(other, null, null);
+            HOST_BUFFER.store(inner.as_mut_ptr() as usize, Ordering::SeqCst);
+            object_get_buffer(object, &mut at, &mut len);
+            stream_end_updating(other);
+            HOST_BUFFER.store(samples.as_mut_ptr() as usize, Ordering::SeqCst);
+            object_get_buffer(object, &mut at, &mut len);
+            stream_end_updating(stream);
+            assert!((samples[0] / 0.01 - gain).abs() < 0.01, "{}", samples[0]);
+            assert!((inner[0] / 0.01 - gain).abs() < 0.01, "{}", inner[0]);
+
             // Released for good: forgotten.
             stream_release(stream);
+            stream_release(other);
         }
         assert!(leveler_of(stream as usize).is_none());
+        assert!(leveler_of(other as usize).is_none());
     }
 
     fn leveler() -> Leveler {
@@ -1141,7 +1203,7 @@ mod tests {
             assert!(hook.install(this, 3, our_get as *const () as usize));
             assert!(hook.install(this, 3, our_get as *const () as usize));
             assert_eq!(slot(this, 3), our_get as *const () as usize);
-            assert_eq!(hook.original(this), host_get as *const () as usize);
+            assert_eq!(hook.original(this), Some(host_get as *const () as usize));
         }
         assert_eq!(hook.0.read().unwrap().len(), 1);
     }
