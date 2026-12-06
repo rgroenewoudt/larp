@@ -129,6 +129,11 @@ The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process
 | `LARP_DSP_REVERB` | `0`, `1` | `1` | Set `0` to bypass the CPU convolution reverb. Convolution streams pass their dry input through with the DSP command's gain ramp; useful for comparing audio stutter, but changes the sound. |
 | `LARP_XMA_PRIORITY` | `-2` to `2` (Windows thread priority offset; clamped) | `1` (above normal) | Priority of the XMA audio decoder thread. Unset, it runs above normal. `0` keeps it at normal priority, for a CPU with enough cores that the decoder should stay out of the way of everything else. If the thread does not start, `play.log` says so and there is nothing to wake. |
 
+### Audio
+| Variable | Values | Default | Description |
+|---|---|---|---|
+| `LARP_LOUDNESS_EQ` | `off`, `low`, `medium`, `high` | `off` | Loudness equalization of the title's Spatial Audio output: quiet sound such as speech is raised toward a steady level (by at most +2, +4 or +6 dB), loud sound is not raised and nothing is made softer. |
+
 ### Mods, AMD Workarounds, Performance & Diagnostics
 | Variable | Values | Default | Description |
 |---|---|---|---|
