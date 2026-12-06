@@ -219,6 +219,14 @@ pub fn hdr_active() -> bool {
     HDR_ACTIVE.load(Ordering::Relaxed)
 }
 
+/// The colour space of the scene plane of the title's last present
+/// (`crate::queue`), a `DXGI_COLOR_SPACE_TYPE`.
+static PLANE_COLOR_SPACE: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn set_plane_color_space(color_space: u32) {
+    PLANE_COLOR_SPACE.store(color_space, Ordering::Relaxed);
+}
+
 /// The paper white a `LARP_HDR_PAPER_WHITE` value gives: 150 for none or
 /// one that is not a number, else the number within 80..=500.
 fn env_paper_white(value: Option<&str>) -> f32 {

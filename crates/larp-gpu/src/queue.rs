@@ -52,6 +52,7 @@ struct Queue {
     pix_active: AtomicBool,
 }
 const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
+const _: () = assert!(std::mem::size_of::<Plane>() == 72);
 
 impl Queue {
     fn record_pix_begin(&self, begin: impl FnOnce(u64) -> crate::pix::BeginOutcome) {
@@ -835,7 +836,6 @@ pub(crate) struct Plane {
     colour_space: u32,
     _rest: [u32; 7],
 }
-const _: () = assert!(std::mem::size_of::<Plane>() == 72);
 /// The colour space a plane in HDR10 has: PQ over BT.2020
 /// (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
 const HDR10_COLOUR_SPACE: u32 = 12;
@@ -1244,6 +1244,7 @@ extern "system" fn present(
         &[]
     };
     let base = base_plane(all);
+    crate::hdr::set_plane_color_space(all.get(base).map_or(0, |plane| plane.colour_space));
     if base != 0 {
         static ONCE: AtomicBool = AtomicBool::new(false);
         if !ONCE.swap(true, Ordering::Relaxed) {
