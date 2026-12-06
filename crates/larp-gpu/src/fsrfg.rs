@@ -58,6 +58,7 @@ const HEADERS_VERSION: u32 = (4 << 22) | 2;
 
 /// `FfxApiBackbufferTransferFunction`.
 const TRANSFER_SRGB: u32 = 0;
+const TRANSFER_PQ: u32 = 1;
 const TRANSFER_SCRGB: u32 = 2;
 
 /// `ffxCreateContextDescFrameGeneration`.
@@ -174,11 +175,10 @@ pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_out
     flags
 }
 
-/// The swap chain's colour space is left at DXGI's default, which for a
-/// half-float picture is linear scRGB: the one picture format of ours that
-/// is high dynamic range.
+/// A half-float picture is linear scRGB (DXGI's default colour space for
+/// it); a 10-bit one is HDR10 PQ while the swap chain shows HDR10.
 fn hdr(picture: DXGI_FORMAT) -> bool {
-    picture == DXGI_FORMAT_R16G16B16A16_FLOAT
+    picture == DXGI_FORMAT_R16G16B16A16_FLOAT || crate::hdr::pq_picture(picture)
 }
 
 /// A frame generation context of the runtime's.
@@ -372,7 +372,15 @@ impl Context {
         }
         let mut outputs = [Resource::NONE; 4];
         outputs[0] = ffx::resource(f.output, ffx::STATE_UNORDERED_ACCESS);
-        let hdr = hdr(f.format);
+        let (transfer, luminance) = if f.format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+            // scRGB's 1.0 is 80 nits: a range of 0 to 80 leaves its values
+            // as they are in the runtime's linear colour.
+            (TRANSFER_SCRGB, [0.0, 80.0])
+        } else if crate::hdr::pq_picture(f.format) {
+            (TRANSFER_PQ, [0.0, 10000.0])
+        } else {
+            (TRANSFER_SRGB, [0.0, 0.0])
+        };
         let generate = Generate {
             header: Header::new(ffx::DISPATCH_FRAMEGENERATION),
             list: list.as_raw(),
@@ -380,10 +388,8 @@ impl Context {
             outputs,
             count: 1,
             reset: f.reset,
-            // scRGB's 1.0 is 80 nits: a range of 0 to 80 leaves its values
-            // as they are in the runtime's linear colour.
-            transfer: if hdr { TRANSFER_SCRGB } else { TRANSFER_SRGB },
-            luminance: if hdr { [0.0, 80.0] } else { [0.0, 0.0] },
+            transfer,
+            luminance,
             rect,
             frame,
         };
