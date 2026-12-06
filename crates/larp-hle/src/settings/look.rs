@@ -105,6 +105,10 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         ],
     ),
     (
+        "look.tab.audio",
+        &[("look.section.output", &["+loudness_eq"])],
+    ),
+    (
         "look.tab.memory",
         &[("look.section.memory", &["+stream_budget", "+card_budget", "*heap", "nvapi_cvv"])],
     ),

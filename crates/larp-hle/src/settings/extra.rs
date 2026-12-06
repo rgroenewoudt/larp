@@ -165,6 +165,12 @@ pub(super) const STARTS: &[Start] = &[
     },
     Start { key: "panel_small_detail", store: Store::Menu, values: ON_OFF, first: Some("LARP_PANEL_SMALL_DETAIL") },
     Start {
+        key: "loudness_eq",
+        store: Store::Menu,
+        values: &[("off", "menu.choice.off"), ("low", "menu.choice.low"), ("medium", "menu.choice.medium"), ("high", "menu.choice.high")],
+        first: Some("LARP_LOUDNESS_EQ"),
+    },
+    Start {
         key: "display_mode",
         store: Store::Menu,
         values: &[("windowed", "look.display.windowed"), ("borderless", "look.display.borderless")],
