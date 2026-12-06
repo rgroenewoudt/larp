@@ -66,6 +66,7 @@ pub(crate) fn all_with(title_memory: bool) -> Vec<HleModule> {
         waits::module(),
         xmem::module(),
         xsystem::module(),
+        crate::loudness_eq::module(),
     ];
     if title_memory {
         all.push(xmem::release_module());
