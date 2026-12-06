@@ -54,6 +54,9 @@ pub enum Target {
     /// Opt-in NVAPI CPU-Visible VRAM (CVV) for NVIDIA GPUs with Resizable BAR /
     /// expanded BAR1 (> 256 MiB) when D3D12 `GPU_UPLOAD` is unavailable: 0 off, 1 on.
     NvapiCvv,
+    /// HDR10 output on a display with Windows HDR on (`larp_gpu::hdr`):
+    /// 0 off, 1 on.
+    Hdr,
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
@@ -84,6 +87,7 @@ impl Target {
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
             Target::NvapiCvv => Some("off"),
+            Target::Hdr => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
         }
@@ -105,6 +109,7 @@ impl Target {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
+            | Target::Hdr
             | Target::FirstPerson
             | Target::Language => false,
         }
@@ -245,7 +250,7 @@ pub fn renamed_key(key: &str) -> Option<&'static str> {
 /// title's graphics, advanced graphics and video parts: what the layer's
 /// presentation decides on this host (adapter and output, the other
 /// resolutions, refresh rate, the window, triple buffering) and the HDR
-/// fields (the layer's swap chain is not an HDR one).
+/// fields (the layer's own option `hdr` decides HDR).
 pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "language",
@@ -399,6 +404,16 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LARP_EXPOSURE"),
+    },
+    Setting {
+        key: "hdr",
+        page: Page::Picture,
+        label: "HDR output",
+        about: "HDR10 output when Windows HDR is on for the display. The interface is shown at Windows' SDR content brightness. Takes effect at the next start.",
+        target: Target::Hdr,
+        choices: SWITCH,
+        when: When::Start("the game is told once, at start, whether the display shows HDR"),
+        env: Some("LARP_HDR"),
     },
     Setting {
         key: "frame_generation",

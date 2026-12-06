@@ -1,6 +1,7 @@
-//! HDR10 presentation (`LARP_HDR=1`): the display's luminance for the
-//! title's `XDisplayTryEnableHdrMode`, and the swap chain's colour space
-//! from the colour space of the scene plane the title presents.
+//! HDR10 presentation (`hdr = on` in the settings, F10, or `LARP_HDR=1`):
+//! the display's luminance for the title's `XDisplayTryEnableHdrMode`, and
+//! the swap chain's colour space from the colour space of the scene plane
+//! the title presents.
 //!
 //! The display is asked once, the first time it is needed: a change of
 //! Windows HDR or of the display applies at the next start.
@@ -30,17 +31,25 @@ use windows::core::Interface;
 
 static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// Whether HDR10 output was opted in via `LARP_HDR=1`.
-pub fn hdr_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_HDR").is_ok_and(|v| asked_on(&v))
-            || std::env::var("DARNER_HDR").is_ok_and(|v| asked_on(&v))
-    })
+/// HDR10 output asked for by the settings (`hdr`, or `LARP_HDR`, which
+/// wins over the file), given once before the title starts.
+static ASKED: AtomicBool = AtomicBool::new(false);
+
+/// Sets whether HDR10 output is asked for in this run (called by
+/// `larp_hle::settings::load` before the title starts).
+pub fn ask(on: bool) {
+    ASKED.store(on, Ordering::Relaxed);
 }
 
-/// Whether a `LARP_HDR` value asks for HDR10: `1`, the spaces around it
-/// left out (a cmd line's `set LARP_HDR=1 && ...` leaves `1 `, which kept
+/// Whether HDR10 output is asked for in this run: by the settings ([`ask`]:
+/// `hdr` in the file or the F10 menu, or `LARP_HDR`), or `DARNER_HDR=1`.
+pub fn hdr_enabled() -> bool {
+    static DARNER: OnceLock<bool> = OnceLock::new();
+    ASKED.load(Ordering::Relaxed) || *DARNER.get_or_init(|| std::env::var("DARNER_HDR").is_ok_and(|v| asked_on(&v)))
+}
+
+/// Whether a `DARNER_HDR` value asks for HDR10: `1`, the spaces around it
+/// left out (a cmd line's `set DARNER_HDR=1 && ...` leaves `1 `, which kept
 /// HDR off with nothing said), as `LARP_HDR_PAPER_WHITE` is read.
 fn asked_on(value: &str) -> bool {
     value.trim() == "1"
@@ -59,6 +68,17 @@ mod tests {
         for v in ["", "0", " 0 ", "10", "on"] {
             assert!(!asked_on(v), "{v:?} does not");
         }
+    }
+
+    #[test]
+    fn the_status_says_what_is_shown_and_why_not() {
+        use DisplayHdr::*;
+        assert_eq!(status_of(false, false, true, Off), None);
+        assert_eq!(status_of(true, true, false, On(1000)), Some("status.hdr_active"));
+        assert_eq!(status_of(true, false, true, On(1000)), Some("status.hdr_refused"));
+        assert_eq!(status_of(true, false, false, Off), Some("status.hdr_windows_off"));
+        assert_eq!(status_of(true, false, false, Unable), Some("status.hdr_unable"));
+        assert_eq!(status_of(true, false, false, On(1000)), Some("status.hdr_waiting"));
     }
 
     #[test]
@@ -185,7 +205,7 @@ fn display() -> &'static Display {
 }
 
 /// What the display the game starts on can do and does about HDR.
-pub fn display_hdr() -> DisplayHdr {
+fn display_hdr() -> DisplayHdr {
     display().state
 }
 
@@ -212,7 +232,8 @@ fn white_level_nits(level: u32) -> Option<f32> {
 }
 
 /// Host display HDR luminance `[min, max, max_full_frame]` in nits when
-/// `LARP_HDR=1` and the Windows display is in HDR mode.
+/// HDR10 output is asked for ([`hdr_enabled`]) and the Windows display is
+/// in HDR mode.
 pub fn display_info() -> Option<[f32; 3]> {
     static INFO: OnceLock<Option<[f32; 3]>> = OnceLock::new();
     *INFO.get_or_init(|| {
@@ -438,4 +459,33 @@ pub(crate) fn show_color_space(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
     SWAP_SET.store(want.0, Ordering::Relaxed);
     SWAP_REFUSED.store(-1, Ordering::Relaxed);
     tracing::info!(color_space = want.0, format = format.0, plane_color_space, frame, "swap chain: colour space set");
+}
+
+/// For the settings menu: what this run shows, or why it shows no HDR;
+/// empty while HDR is not asked for.
+pub fn status() -> String {
+    if !hdr_enabled() {
+        return String::new();
+    }
+    match status_of(true, hdr_active(), pq_refused(), display_hdr()) {
+        Some(key @ "status.hdr_active") => {
+            let nits = format!("{:.0}", display_info().map_or(0.0, |[_, max, _]| max));
+            larp_core::i18n::format(key, &[&nits])
+        }
+        Some(key) => larp_core::i18n::text(key).to_owned(),
+        None => String::new(),
+    }
+}
+
+/// The status line's key: HDR shown, or why not, in the order the user can
+/// do something about it.
+fn status_of(enabled: bool, active: bool, refused: bool, display: DisplayHdr) -> Option<&'static str> {
+    Some(match display {
+        _ if !enabled => return None,
+        _ if active => "status.hdr_active",
+        _ if refused => "status.hdr_refused",
+        DisplayHdr::Off => "status.hdr_windows_off",
+        DisplayHdr::Unable => "status.hdr_unable",
+        DisplayHdr::On(_) | DisplayHdr::Unknown => "status.hdr_waiting",
+    })
 }
