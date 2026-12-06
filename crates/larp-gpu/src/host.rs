@@ -17209,11 +17209,6 @@ impl Host {
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| println!("resolution     title presented a {}x{} primary plane", own.0, own.1));
         }
-        // The first plane is copied where it has the picture's size and no
-        // exposure adjustment is active; otherwise it is drawn through `planes`.
-        let whole = own == (width, height)
-            && !crate::planes::exposure_active()
-            && crate::planes::aspect_viewport([width, height]).is_none();
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, Ordering::Relaxed) {
@@ -17222,7 +17217,7 @@ impl Host {
                     over = ?over.iter().map(|plane| (plane.2, plane.3)).collect::<Vec<_>>(),
                     picture = ?(width, height),
                     frame,
-                    "present: the title presents more than one plane; the later ones are blended over the first"
+                    "present: the title presents more than one plane; the others are blended over the scene plane"
                 );
             }
         }
@@ -17292,6 +17287,12 @@ impl Host {
             }
         }
         crate::hdr::show_color_space(&p.swap_chain, format, frame);
+        // The scene plane is copied where it has the picture's size and
+        // `planes` need not draw it for the swap chain's colour space just set
+        // (`planes::scene_drawn`); otherwise it is drawn through `planes`.
+        let whole = own == (width, height)
+            && !crate::planes::scene_drawn(!over.is_empty())
+            && crate::planes::aspect_viewport([width, height]).is_none();
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
@@ -17358,12 +17359,9 @@ impl Host {
             }
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                if !whole {
-                    crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
-                }
-                for plane in &over {
-                    crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
-                }
+                let scene = (!whole).then_some((texture, format));
+                let laid: Vec<_> = over.iter().map(|plane| (&plane.0.texture, plane.1)).collect();
+                crate::planes::record_planes(self, list, &back, [width, height], format, scene, &laid);
             }
             let capture = crate::capture::wanted(frame)
                 .then(|| {

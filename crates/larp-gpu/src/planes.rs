@@ -34,11 +34,14 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 const SOURCE: &str = r#"
 Texture2D<float4> plane : register(t0);
+Texture2D<float4> over : register(t1);
 SamplerState stretch : register(s0);
 cbuffer Params : register(b0) {
     float exposure_mul;
     float paper_white_nits;
     uint flags;
+    float over_left;
+    float over_width;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -61,18 +64,51 @@ float3 linear_to_pq(float3 nits) {
     float3 p = pow(y, 0.1593017578125);
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
+static const float3x3 BT709_TO_BT2020 = {
+    0.6274039, 0.3292830, 0.0433131,
+    0.0690973, 0.9195404, 0.0113623,
+    0.0163914, 0.0880133, 0.8955953,
+};
+static const float3x3 BT2020_TO_BT709 = {
+    1.6604910, -0.5876411, -0.0728499,
+    -0.1245505, 1.1328999, -0.0083494,
+    -0.0181508, -0.1005789, 1.1187297,
+};
+// An SDR colour (gamma 2.2, BT.709, premultiplied) as straight linear
+// BT.2020 nits at paper white, and its alpha.
+float4 sdr_to_nits(float4 c) {
+    float a = saturate(c.a);
+    float3 straight = a > 0.0 ? saturate(c.rgb / a) : 0.0;
+    return float4(mul(BT709_TO_BT2020, pow(straight, 2.2)) * paper_white_nits, a);
+}
+// An HDR10 scene as SDR (gamma 2.2, BT.709): paper white at 1, linear up to
+// a knee and rolled off above it, by the largest channel to keep the hue.
+float3 sdr_from_pq(float3 pq) {
+    float3 l = max(mul(BT2020_TO_BT709, pq_to_linear(pq)) * (exposure_mul / paper_white_nits), 0.0);
+    float m = max(l.r, max(l.g, l.b));
+    static const float KNEE = 0.75;
+    float x = (m - KNEE) / (1.0 - KNEE);
+    float t = m <= KNEE ? m : KNEE + (1.0 - KNEE) * x / (1.0 + x);
+    return pow(saturate(m > 0.0 ? l * (t / m) : 0.0), 1.0 / 2.2);
+}
 float4 texel(Corner c) : SV_Target {
     float4 col = plane.Sample(stretch, c.uv);
-    // flags & 2: SDR UI plane over HDR10 PQ back buffer
+    // flags & 8: an HDR10 scene (t0) with an SDR interface plane (t1) over
+    // it at paper white, blended in linear light.
+    if ((flags & 8u) != 0u) {
+        float2 at = float2((c.uv.x - over_left) / over_width, c.uv.y);
+        float4 ui = at.x >= 0.0 && at.x <= 1.0 ? sdr_to_nits(over.Sample(stretch, at)) : 0.0;
+        float3 scene = pq_to_linear(col.rgb) * exposure_mul;
+        return float4(linear_to_pq(ui.rgb * ui.a + scene * (1.0 - ui.a)), 1.0);
+    }
+    // flags & 4: an HDR10 scene on an SDR back buffer, tone mapped.
+    if ((flags & 4u) != 0u) {
+        return float4(sdr_from_pq(col.rgb), 1.0);
+    }
+    // flags & 2: an SDR plane blended over an HDR10 back buffer as PQ.
     if ((flags & 2u) != 0u) {
-        float3 lin709 = pow(saturate(col.rgb), 2.2);
-        float3 lin2020 = float3(
-            0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
-            0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
-            0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
-        );
-        col.rgb = linear_to_pq(lin2020 * paper_white_nits);
-        return col;
+        float4 ui = sdr_to_nits(col);
+        return float4(linear_to_pq(ui.rgb) * ui.a, ui.a);
     }
     if (exposure_mul != 1.0) {
         if ((flags & 1u) != 0u) {
@@ -118,7 +154,8 @@ pub fn exposure_status() -> String {
 }
 
 /// Views of planes, in a heap of ours used as a ring: a view lasts until
-/// its list has run, and a present records one for each plane it draws.
+/// its list has run, and a present records two for each plane it draws
+/// (`t0` and `t1`; even, so a pair never wraps).
 const VIEWS: u32 = 64;
 
 /// What the planes are drawn with: the heap of their views, the root
@@ -156,7 +193,7 @@ impl Pass {
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let range = D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-            NumDescriptors: 1,
+            NumDescriptors: 2,
             BaseShaderRegister: 0,
             RegisterSpace: 0,
             OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
@@ -175,7 +212,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 3,
+                        Num32BitValues: 5,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -290,12 +327,6 @@ impl Pass {
     }
 }
 
-/// Records into `list`, a list of the layer's own, the draw of `plane`
-/// over all of `back`: `back` a render target of `size` and `format`,
-/// `plane` readable by pixel shaders and viewed as `viewed`; blended over
-/// what `back` holds (`blend`) or in place of it. The draw sets the list's
-/// descriptor heap, root signature, pipeline, target, viewport, scissor
-/// and topology and puts none of them back. False if nothing was drawn.
 /// Computes an aspect-preserving viewport inside `buf` (`[buf_w, buf_h]`) for a window
 /// client size `win` (`[win_w, win_h]`) so DWM's stretch onto 16:10 (`1920x1200`),
 /// 21:9 (`3440x1440`), or 32:9 (`5120x1440`) monitors produces unstretched square pixels
@@ -339,20 +370,106 @@ pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     aspect_viewport_for(buf, win)
 }
 
-pub(crate) fn record(
+/// Whether the scene plane is drawn rather than copied: an exposure
+/// offset, an HDR10 scene shown in SDR (tone mapped), or interface planes
+/// (`over`) composed over an HDR10 scene.
+pub(crate) fn scene_drawn(over: bool) -> bool {
+    exposure_active() || matches!(scene_flags(crate::hdr::hdr_active(), crate::hdr::scene_pq(), over), 4 | 8)
+}
+
+/// The scene draw's flags: on an HDR10 back buffer composed with the first
+/// interface plane over it (8) or alone (1, exposure in PQ); an HDR10 scene
+/// tone mapped to an SDR back buffer (4); else as it is (0).
+fn scene_flags(hdr: bool, scene_pq: bool, over: bool) -> u32 {
+    match (hdr, scene_pq) {
+        (true, _) if over => 8,
+        (true, _) => 1,
+        (false, true) => 4,
+        (false, false) => 0,
+    }
+}
+
+/// Records into `list`, a list of the layer's own, the draws of the scene
+/// plane (`None`: copied into `back` whole) and of the planes `over` it,
+/// each blended over what `back` holds, in their order: `back` a render
+/// target of `size` and `format`, each plane readable by pixel shaders and
+/// viewed as the format given with it. On an HDR10 back buffer the first
+/// plane over the scene is blended over it in linear light. The draws set
+/// the list's descriptor heap, root signature, pipeline, target, viewport,
+/// scissor and topology and put none of them back.
+pub(crate) fn record_planes(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
     back: &ID3D12Resource,
     size: [u32; 2],
     format: DXGI_FORMAT,
-    plane: &ID3D12Resource,
-    viewed: DXGI_FORMAT,
+    scene: Option<(&ID3D12Resource, DXGI_FORMAT)>,
+    over: &[(&ID3D12Resource, DXGI_FORMAT)],
+) {
+    let mut rest = over;
+    if let Some(scene) = scene {
+        let hdr = crate::hdr::hdr_active();
+        let flags = scene_flags(hdr, crate::hdr::scene_pq(), !over.is_empty());
+        let composed = flags == 8 && draw(host, list, back, size, format, [scene, over[0]], false, flags);
+        if composed {
+            rest = &over[1..];
+        } else {
+            draw(host, list, back, size, format, [scene, scene], false, scene_flags(hdr, crate::hdr::scene_pq(), false));
+        }
+    }
+    for &plane in rest {
+        draw(host, list, back, size, format, [plane, plane], true, if crate::hdr::hdr_active() { 2 } else { 0 });
+    }
+}
+
+/// The viewport a plane is drawn into on `back` of `size`, and whether it
+/// leaves bars: the window's aspect ([`aspect_viewport`]), and for an
+/// interface plane (`over`) of 16:9 on a native output of another aspect,
+/// its 16:9 in the middle.
+fn viewport(size: [u32; 2], over: Option<&ID3D12Resource>) -> (D3D12_VIEWPORT, bool) {
+    let window_viewport = aspect_viewport(size);
+    let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
+        TopLeftX: 0.0,
+        TopLeftY: 0.0,
+        Width: size[0] as f32,
+        Height: size[1] as f32,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    });
+    if let Some(plane) = over
+        && !crate::hud_layout::active()
+        && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1]))
+    {
+        // SAFETY: a live resource.
+        let source = unsafe { plane.GetDesc() };
+        if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
+            let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
+            vp.TopLeftX += (vp.Width - width) * 0.5;
+            vp.Width = width;
+        }
+    }
+    (vp, window_viewport.is_some())
+}
+
+/// Records the draw of `planes` (`t0`, and `t1` for a composed draw, each
+/// with the format it is viewed as) over all of `back` with `flags` (the
+/// shader's), blended over what it holds (`blend`) or in place of it, as
+/// [`record_planes`] says. False if nothing was drawn.
+#[allow(clippy::too_many_arguments)]
+fn draw(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    planes: [(&ID3D12Resource, DXGI_FORMAT); 2],
     blend: bool,
+    flags: u32,
 ) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
-    let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
-    let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+    let slot = pass.next.fetch_add(2, Ordering::Relaxed) % VIEWS;
+    let view = |viewed: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: viewed,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
         Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
@@ -360,49 +477,33 @@ pub(crate) fn record(
             Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
         },
     };
-    let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
     let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
     let target = host.rtv(0, Some(back), None);
-    // SAFETY: an open list; a slot of our heap; live resources and objects
-    // (the pass's own live as long as the process).
+    let composed = flags == 8;
+    let (vp, bars) = viewport(size, (blend && !composed).then_some(planes[0].0));
+    let over_rect = if composed {
+        let ui = viewport(size, Some(planes[1].0)).0;
+        [(ui.TopLeftX - vp.TopLeftX) / vp.Width, ui.Width / vp.Width]
+    } else {
+        [0.0, 1.0]
+    };
+    let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
+    let paper_white = crate::hdr::paper_white();
+    let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags, over_rect[0].to_bits(), over_rect[1].to_bits()];
+    // SAFETY: an open list; two slots of our heap; live resources and
+    // objects (the pass's own live as long as the process).
     unsafe {
-        host.device.CreateShaderResourceView(plane, Some(&view), cpu);
-        crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
+        for (i, (plane, viewed)) in planes.into_iter().enumerate() {
+            let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + i as u32) * pass.step) as usize };
+            host.device.CreateShaderResourceView(plane, Some(&view(viewed)), cpu);
+            crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
+        }
         list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         list.SetGraphicsRootSignature(&pass.root);
         list.SetPipelineState(&pipeline);
         list.SetGraphicsRootDescriptorTable(0, gpu);
-        let hdr = crate::hdr::hdr_active();
-        let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
-        let paper_white = crate::hdr::paper_white();
-        let flags: u32 = if hdr && blend {
-            2
-        } else if hdr {
-            1
-        } else {
-            0
-        };
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
-        let window_viewport = aspect_viewport(size);
-        let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
-            TopLeftX: 0.0,
-            TopLeftY: 0.0,
-            Width: size[0] as f32,
-            Height: size[1] as f32,
-            MinDepth: 0.0,
-            MaxDepth: 1.0,
-        });
-        if blend && !crate::hud_layout::active()
-            && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
-            let source = plane.GetDesc();
-            if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
-                let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
-                vp.TopLeftX += (vp.Width - width) * 0.5;
-                vp.Width = width;
-            }
-        }
-        if !blend && window_viewport.is_some() {
+        if !blend && bars {
             list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
         }
         list.OMSetRenderTargets(1, Some(&target), false, None);
@@ -431,5 +532,93 @@ mod tests {
         let uw = aspect_viewport_for([3840, 2160], [3440, 1440]).unwrap();
         assert_eq!(uw.TopLeftY, 0.0);
         assert!((uw.Width - 2857.67).abs() < 1.0);
+    }
+
+    #[test]
+    fn the_shader_compiles() {
+        use windows::core::s;
+        crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1")).unwrap();
+        crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1")).unwrap();
+    }
+
+    #[test]
+    fn the_scene_is_composed_on_hdr_and_tone_mapped_on_sdr() {
+        // (HDR10 back buffer, HDR10 scene, interface planes over it.)
+        assert_eq!(scene_flags(true, true, true), 8);
+        assert_eq!(scene_flags(true, true, false), 1);
+        assert_eq!(scene_flags(false, true, true), 4);
+        assert_eq!(scene_flags(false, true, false), 4);
+        assert_eq!(scene_flags(false, false, true), 0);
+    }
+
+    /// Linear BT.709 to linear BT.2020, rows applied to a column (r, g, b);
+    /// the shader carries the same seven digits.
+    const P709_TO_P2020: [[f64; 3]; 3] = [
+        [0.6274039, 0.3292830, 0.0433131],
+        [0.0690973, 0.9195404, 0.0113623],
+        [0.0163914, 0.0880133, 0.8955953],
+    ];
+
+    /// Linear BT.2020 to linear BT.709, the inverse of [`P709_TO_P2020`].
+    const P2020_TO_P709: [[f64; 3]; 3] = [
+        [1.6604910, -0.5876411, -0.0728499],
+        [-0.1245505, 1.1328999, -0.0083494],
+        [-0.0181508, -0.1005789, 1.1187297],
+    ];
+
+    /// CIE xy of the primaries (red, green, blue) as BT.709 and BT.2020 give
+    /// them, and of D65.
+    const XY_709: [[f64; 2]; 3] = [[0.64, 0.33], [0.30, 0.60], [0.15, 0.06]];
+    const XY_2020: [[f64; 2]; 3] = [[0.708, 0.292], [0.170, 0.797], [0.131, 0.046]];
+    const XY_D65: [f64; 2] = [0.3127, 0.3290];
+
+    type M3 = [[f64; 3]; 3];
+
+    fn mul(a: &M3, b: &M3) -> M3 {
+        std::array::from_fn(|r| std::array::from_fn(|c| (0..3).map(|k| a[r][k] * b[k][c]).sum()))
+    }
+
+    fn inverse(m: &M3) -> M3 {
+        let [[a, b, c], [d, e, f], [g, h, i]] = *m;
+        let det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+        [
+            [(e * i - f * h) / det, (c * h - b * i) / det, (b * f - c * e) / det],
+            [(f * g - d * i) / det, (a * i - c * g) / det, (c * d - a * f) / det],
+            [(d * h - e * g) / det, (b * g - a * h) / det, (a * e - b * d) / det],
+        ]
+    }
+
+    /// Linear RGB of the given primaries to CIE XYZ, white at D65 with Y = 1.
+    fn to_xyz(primaries: &[[f64; 2]; 3]) -> M3 {
+        let xyz = |[x, y]: [f64; 2]| [x / y, 1.0, (1.0 - x - y) / y];
+        let columns = primaries.map(xyz);
+        let unscaled: M3 = std::array::from_fn(|r| std::array::from_fn(|c| columns[c][r]));
+        let white = xyz(XY_D65);
+        let inv = inverse(&unscaled);
+        let scale: [f64; 3] = std::array::from_fn(|r| (0..3).map(|c| inv[r][c] * white[c]).sum());
+        std::array::from_fn(|r| std::array::from_fn(|c| unscaled[r][c] * scale[c]))
+    }
+
+    #[test]
+    fn the_gamut_matrix_follows_from_the_primaries() {
+        let up = mul(&inverse(&to_xyz(&XY_2020)), &to_xyz(&XY_709));
+        let down = mul(&inverse(&to_xyz(&XY_709)), &to_xyz(&XY_2020));
+        for r in 0..3 {
+            for c in 0..3 {
+                assert!((up[r][c] - P709_TO_P2020[r][c]).abs() < 5e-7, "[{r}][{c}]");
+                assert!((down[r][c] - P2020_TO_P709[r][c]).abs() < 5e-7, "down [{r}][{c}]");
+            }
+            assert!((P709_TO_P2020[r].iter().sum::<f64>() - 1.0).abs() < 1e-6, "white stays white");
+        }
+    }
+
+    /// The shader carries the matrices' seven digits.
+    #[test]
+    fn the_shader_carries_the_same_numbers() {
+        for matrix in [P709_TO_P2020, P2020_TO_P709] {
+            for row in matrix.map(|row| row.map(|v| format!("{v:.7}")).join(", ")) {
+                assert!(SOURCE.contains(row.as_str()), "lost the matrix row {row}");
+            }
+        }
     }
 }
