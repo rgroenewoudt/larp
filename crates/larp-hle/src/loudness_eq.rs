@@ -16,10 +16,11 @@
 //! by the same gain so the objects keep their balance. What the host's mix
 //! of them still puts over full scale is left to its audio engine's limiter.
 //!
-//! The hooks are slots of the host's vtables, patched in place as the title
-//! first meets each interface. A vtable is shared by every object of its
-//! class, so other users of these classes pass through them: only
-//! Spatial Audio objects are scaled.
+//! The title's `CoCreateInstance` import is ours, and passes the call on to
+//! the host's. The other hooks are slots of the host's vtables, patched in
+//! place as the title first meets each interface. A vtable is shared by
+//! every object of its class, so other users of these classes pass through
+//! them: only Spatial Audio objects are scaled.
 
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -32,9 +33,11 @@ use windows_sys::Win32::System::Memory::{
     PAGE_EXECUTE_WRITECOPY, PAGE_READWRITE, VirtualProtect, VirtualQuery,
 };
 
-type Hresult = i32;
+use larp_gpu::object::{HRESULT, Iid, guid};
 
-const E_FAIL: Hresult = 0x8000_4005_u32 as i32;
+use crate::{HleModule, hle_export};
+
+const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 
 /// Peaks are kept below this, -1 dBFS.
 const CEILING: f32 = 0.891;
@@ -47,21 +50,32 @@ const LEVEL_RELEASE_TIME: f32 = 0.3;
 const ATTACK_TIME: f32 = 0.05;
 const RELEASE_TIME: f32 = 1.5;
 
-/// A GUID as it lies in memory.
-const fn guid(value: u128) -> [u8; 16] {
-    let b = value.to_be_bytes();
-    [
-        b[3], b[2], b[1], b[0], b[5], b[4], b[7], b[6], b[8], b[9], b[10], b[11], b[12], b[13],
-        b[14], b[15],
-    ]
-}
-
-const CLSID_MM_DEVICE_ENUMERATOR: [u8; 16] = guid(0xbcde0395_e52f_467c_8e3d_c4579291692e);
-const IID_MM_DEVICE_ENUMERATOR: [u8; 16] = guid(0xa95664d2_9614_4f35_a746_de8db63617e6);
-const IID_SPATIAL_AUDIO_CLIENT: [u8; 16] = guid(0xbbf8e066_aaaa_49be_9a4d_fd2a858ea27f);
-const IID_SPATIAL_AUDIO_RENDER_STREAM: [u8; 16] = guid(0xbab5f473_b423_477b_85f5_b5a332a04153);
-const SUBTYPE_PCM: [u8; 16] = guid(0x00000001_0000_0010_8000_00aa00389b71);
-const SUBTYPE_IEEE_FLOAT: [u8; 16] = guid(0x00000003_0000_0010_8000_00aa00389b71);
+const CLSID_MM_DEVICE_ENUMERATOR: Iid = guid(
+    0xbcde0395,
+    0xe52f,
+    0x467c,
+    [0x8e, 0x3d, 0xc4, 0x57, 0x92, 0x91, 0x69, 0x2e],
+);
+const IID_MM_DEVICE_ENUMERATOR: Iid = guid(
+    0xa95664d2,
+    0x9614,
+    0x4f35,
+    [0xa7, 0x46, 0xde, 0x8d, 0xb6, 0x36, 0x17, 0xe6],
+);
+const IID_SPATIAL_AUDIO_CLIENT: Iid = guid(
+    0xbbf8e066,
+    0xaaaa,
+    0x49be,
+    [0x9a, 0x4d, 0xfd, 0x2a, 0x85, 0x8e, 0xa2, 0x7f],
+);
+const IID_SPATIAL_AUDIO_RENDER_STREAM: Iid = guid(
+    0xbab5f473,
+    0xb423,
+    0x477b,
+    [0x85, 0xf5, 0xb5, 0xa3, 0x32, 0xa0, 0x41, 0x53],
+);
+const SUBTYPE_PCM: Iid = guid(1, 0, 0x10, [0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71]);
+const SUBTYPE_IEEE_FLOAT: Iid = guid(3, 0, 0x10, [0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71]);
 
 // Vtable slots, counted from `QueryInterface`.
 const RELEASE: usize = 2;
@@ -112,27 +126,28 @@ fn parse_preset(text: &str) -> Result<Option<Preset>, ()> {
     }))
 }
 
-/// What a title import of `name`, bound to the host's `address`, is bound
-/// to instead.
-pub(crate) fn import(name: &str, address: usize) -> usize {
-    if preset().is_none() || name != "CoCreateInstance" {
-        return address;
+/// The title's `CoCreateInstance`, from the DLLs the host would serve it
+/// from; no exports when the sound is left as it is.
+pub(crate) fn module() -> HleModule {
+    let exports = match preset() {
+        Some(_) => {
+            tracing::info!("loudness eq: the title's CoCreateInstance is ours");
+            vec![hle_export!(CoCreateInstance)]
+        }
+        None => Vec::new(),
+    };
+    HleModule {
+        name: "loudness_eq",
+        dlls: &["ole32.dll", "api-ms-win-core-com-*"],
+        exports,
     }
-    if REAL_CO_CREATE_INSTANCE.set(address).is_ok() {
-        tracing::info!("loudness eq: the title's CoCreateInstance is hooked");
-    } else if REAL_CO_CREATE_INSTANCE.get() != Some(&address) {
-        return address;
-    }
-    co_create_instance as *const () as usize
 }
-
-static REAL_CO_CREATE_INSTANCE: OnceLock<usize> = OnceLock::new();
 
 /// Whether the 16 bytes at `at` are `id`.
 ///
 /// # Safety
 /// `at` is null or points at 16 readable bytes.
-unsafe fn is(at: *const c_void, id: &[u8; 16]) -> bool {
+unsafe fn is(at: *const c_void, id: &Iid) -> bool {
     // SAFETY: as the caller says.
     !at.is_null() && unsafe { at.cast::<[u8; 16]>().read_unaligned() } == *id
 }
@@ -190,12 +205,20 @@ impl Hook {
         }
     }
 
-    /// The host's function behind our hook in `this`'s vtable, `None` for
-    /// a vtable this hook was not installed in.
+    /// The host's function behind our hook in `this`'s vtable, as `F`;
+    /// `None` for a vtable this hook was not installed in.
     ///
     /// # Safety
+    /// `this` is a live COM object, and `F` the function type of the slot.
+    unsafe fn original<F: Copy>(&self, this: *mut c_void) -> Option<F> {
+        const { assert!(size_of::<F>() == size_of::<usize>()) };
+        // SAFETY: as the caller says.
+        unsafe { self.address(this) }.map(|a| unsafe { std::mem::transmute_copy(&a) })
+    }
+
+    /// # Safety
     /// `this` is a live COM object.
-    unsafe fn original(&self, this: *mut c_void) -> Option<usize> {
+    unsafe fn address(&self, this: *mut c_void) -> Option<usize> {
         // SAFETY: as the caller says.
         let vtable = unsafe { *this.cast::<usize>() };
         let all = self.0.read().unwrap_or_else(|e| e.into_inner());
@@ -397,11 +420,7 @@ impl Leveler {
         let gain_db = gain_db.max(0.0);
         let linear = |db: f32| 10f32.powf(db / 20.0);
         // Down at once, so no sample of these passes the ceiling; up gradually.
-        let from = if gain_db < self.gain_db {
-            gain_db
-        } else {
-            self.gain_db
-        };
+        let from = gain_db.min(self.gain_db);
         self.gain_db = gain_db;
         (linear(from), linear(gain_db))
     }
@@ -439,22 +458,22 @@ impl Leveler {
     }
 }
 
-unsafe extern "system" fn co_create_instance(
+#[allow(non_snake_case)]
+unsafe extern "system" fn CoCreateInstance(
     clsid: *const c_void,
     outer: *mut c_void,
     context: u32,
     iid: *const c_void,
     out: *mut *mut c_void,
-) -> Hresult {
+) -> HRESULT {
     type Real = unsafe extern "system" fn(
         *const c_void,
         *mut c_void,
         u32,
         *const c_void,
         *mut *mut c_void,
-    ) -> Hresult;
-    // SAFETY: set before this function is handed out, to the host's own.
-    let real: Real = unsafe { std::mem::transmute(*REAL_CO_CREATE_INSTANCE.get().unwrap()) };
+    ) -> HRESULT;
+    let real = crate::modules::files::host!("ole32.dll", "CoCreateInstance": Real);
     // SAFETY: the title's own arguments.
     let hr = unsafe { real(clsid, outer, context, iid, out) };
     // SAFETY: the title's GUIDs; on success `out` holds an enumerator.
@@ -478,7 +497,7 @@ unsafe fn hook_devices(enumerator: *mut c_void) {
     if DEVICE_HOOKED.load(Ordering::Acquire) {
         return;
     }
-    type GetDefault = unsafe extern "system" fn(*mut c_void, i32, i32, *mut *mut c_void) -> Hresult;
+    type GetDefault = unsafe extern "system" fn(*mut c_void, i32, i32, *mut *mut c_void) -> HRESULT;
     const E_RENDER: i32 = 0;
     const E_CONSOLE: i32 = 0;
     // SAFETY: as the caller says.
@@ -506,20 +525,18 @@ unsafe extern "system" fn device_activate(
     context: u32,
     params: *const c_void,
     out: *mut *mut c_void,
-) -> Hresult {
+) -> HRESULT {
     type Real = unsafe extern "system" fn(
         *mut c_void,
         *const c_void,
         u32,
         *const c_void,
         *mut *mut c_void,
-    ) -> Hresult;
+    ) -> HRESULT;
     // SAFETY: called through the vtable we hooked.
-    let Some(real) = (unsafe { DEVICE_ACTIVATE_HOOK.original(this) }) else {
+    let Some(real) = (unsafe { DEVICE_ACTIVATE_HOOK.original::<Real>(this) }) else {
         return E_FAIL;
     };
-    // SAFETY: the host's function of this slot.
-    let real: Real = unsafe { std::mem::transmute(real) };
     // SAFETY: the caller's own arguments.
     let hr = unsafe { real(this, iid, context, params, out) };
     // SAFETY: on success `out` holds an object of interface `iid`.
@@ -538,19 +555,17 @@ unsafe extern "system" fn client_activate_stream(
     params: *const c_void,
     iid: *const c_void,
     out: *mut *mut c_void,
-) -> Hresult {
+) -> HRESULT {
     type Real = unsafe extern "system" fn(
         *mut c_void,
         *const c_void,
         *const c_void,
         *mut *mut c_void,
-    ) -> Hresult;
+    ) -> HRESULT;
     // SAFETY: called through the vtable we hooked.
-    let Some(real) = (unsafe { CLIENT_STREAM_HOOK.original(this) }) else {
+    let Some(real) = (unsafe { CLIENT_STREAM_HOOK.original::<Real>(this) }) else {
         return E_FAIL;
     };
-    // SAFETY: the host's function of this slot.
-    let real: Real = unsafe { std::mem::transmute(real) };
     // SAFETY: the caller's own arguments.
     let hr = unsafe { real(this, params, iid, out) };
     // SAFETY: on success `out` holds an object of interface `iid`; `params`
@@ -594,14 +609,12 @@ unsafe extern "system" fn stream_activate_object(
     this: *mut c_void,
     kind: u32,
     out: *mut *mut c_void,
-) -> Hresult {
-    type Real = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> Hresult;
+) -> HRESULT {
+    type Real = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT;
     // SAFETY: called through the vtable we hooked.
-    let Some(real) = (unsafe { STREAM_OBJECT_HOOK.original(this) }) else {
+    let Some(real) = (unsafe { STREAM_OBJECT_HOOK.original::<Real>(this) }) else {
         return E_FAIL;
     };
-    // SAFETY: the host's function of this slot.
-    let real: Real = unsafe { std::mem::transmute(real) };
     // SAFETY: the caller's own arguments.
     let hr = unsafe { real(this, kind, out) };
     // SAFETY: on success `out` holds an `ISpatialAudioObject`.
@@ -618,14 +631,12 @@ unsafe extern "system" fn object_get_buffer(
     this: *mut c_void,
     buffer: *mut *mut u8,
     bytes: *mut u32,
-) -> Hresult {
-    type Real = unsafe extern "system" fn(*mut c_void, *mut *mut u8, *mut u32) -> Hresult;
+) -> HRESULT {
+    type Real = unsafe extern "system" fn(*mut c_void, *mut *mut u8, *mut u32) -> HRESULT;
     // SAFETY: called through the vtable we hooked.
-    let Some(real) = (unsafe { OBJECT_BUFFER_HOOK.original(this) }) else {
+    let Some(real) = (unsafe { OBJECT_BUFFER_HOOK.original::<Real>(this) }) else {
         return E_FAIL;
     };
-    // SAFETY: the host's function of this slot.
-    let real: Real = unsafe { std::mem::transmute(real) };
     // SAFETY: the caller's own arguments.
     let hr = unsafe { real(this, buffer, bytes) };
     if hr >= 0 && !buffer.is_null() && !bytes.is_null() {
@@ -648,14 +659,12 @@ unsafe extern "system" fn stream_begin_updating(
     this: *mut c_void,
     dynamic: *mut u32,
     frames: *mut u32,
-) -> Hresult {
-    type Real = unsafe extern "system" fn(*mut c_void, *mut u32, *mut u32) -> Hresult;
+) -> HRESULT {
+    type Real = unsafe extern "system" fn(*mut c_void, *mut u32, *mut u32) -> HRESULT;
     // SAFETY: called through the vtable we hooked.
-    let Some(real) = (unsafe { STREAM_BEGIN_HOOK.original(this) }) else {
+    let Some(real) = (unsafe { STREAM_BEGIN_HOOK.original::<Real>(this) }) else {
         return E_FAIL;
     };
-    // SAFETY: the host's function of this slot.
-    let real: Real = unsafe { std::mem::transmute(real) };
     // SAFETY: the caller's own arguments.
     let hr = unsafe { real(this, dynamic, frames) };
     UPDATES.with(|u| {
@@ -668,8 +677,8 @@ unsafe extern "system" fn stream_begin_updating(
     hr
 }
 
-unsafe extern "system" fn stream_end_updating(this: *mut c_void) -> Hresult {
-    type Real = unsafe extern "system" fn(*mut c_void) -> Hresult;
+unsafe extern "system" fn stream_end_updating(this: *mut c_void) -> HRESULT {
+    type Real = unsafe extern "system" fn(*mut c_void) -> HRESULT;
     let pending = UPDATES.with(|u| {
         let mut updates = u.borrow_mut();
         let at = updates.iter().position(|&(s, _)| s == this as usize)?;
@@ -683,11 +692,9 @@ unsafe extern "system" fn stream_end_updating(this: *mut c_void) -> Hresult {
         unsafe { leveler.update(&pending) };
     }
     // SAFETY: called through the vtable we hooked.
-    let Some(real) = (unsafe { STREAM_END_HOOK.original(this) }) else {
+    let Some(real) = (unsafe { STREAM_END_HOOK.original::<Real>(this) }) else {
         return E_FAIL;
     };
-    // SAFETY: the host's function of this slot.
-    let real: Real = unsafe { std::mem::transmute(real) };
     // SAFETY: the caller's own argument.
     unsafe { real(this) }
 }
@@ -695,11 +702,9 @@ unsafe extern "system" fn stream_end_updating(this: *mut c_void) -> Hresult {
 unsafe extern "system" fn stream_release(this: *mut c_void) -> u32 {
     type Real = unsafe extern "system" fn(*mut c_void) -> u32;
     // SAFETY: called through the vtable we hooked.
-    let Some(real) = (unsafe { STREAM_RELEASE_HOOK.original(this) }) else {
+    let Some(real) = (unsafe { STREAM_RELEASE_HOOK.original::<Real>(this) }) else {
         return 0;
     };
-    // SAFETY: the host's function of this slot.
-    let real: Real = unsafe { std::mem::transmute(real) };
     // SAFETY: the caller's own argument.
     let left = unsafe { real(this) };
     if left == 0 {
@@ -872,13 +877,30 @@ mod tests {
     }
 
     #[test]
-    fn guids_are_laid_out_as_in_memory() {
-        assert_eq!(
-            guid(0x00000003_0000_0010_8000_00aa00389b71),
-            [
-                3, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71
-            ]
-        );
+    fn guids_are_the_documented_ones() {
+        use larp_gpu::object::guid_text;
+        for (id, text) in [
+            (
+                CLSID_MM_DEVICE_ENUMERATOR,
+                "bcde0395-e52f-467c-8e3d-c4579291692e",
+            ),
+            (
+                IID_MM_DEVICE_ENUMERATOR,
+                "a95664d2-9614-4f35-a746-de8db63617e6",
+            ),
+            (
+                IID_SPATIAL_AUDIO_CLIENT,
+                "bbf8e066-aaaa-49be-9a4d-fd2a858ea27f",
+            ),
+            (
+                IID_SPATIAL_AUDIO_RENDER_STREAM,
+                "bab5f473-b423-477b-85f5-b5a332a04153",
+            ),
+            (SUBTYPE_PCM, "00000001-0000-0010-8000-00aa00389b71"),
+            (SUBTYPE_IEEE_FLOAT, "00000003-0000-0010-8000-00aa00389b71"),
+        ] {
+            assert_eq!(guid_text(&id), text);
+        }
     }
 
     fn wave(tag: u16, bits: u16, sub: Option<[u8; 16]>) -> Vec<u8> {
@@ -993,11 +1015,11 @@ mod tests {
         );
     }
 
-    unsafe extern "system" fn host_begin(_: *mut c_void, _: *mut u32, _: *mut u32) -> Hresult {
+    unsafe extern "system" fn host_begin(_: *mut c_void, _: *mut u32, _: *mut u32) -> HRESULT {
         0
     }
 
-    unsafe extern "system" fn host_end(_: *mut c_void) -> Hresult {
+    unsafe extern "system" fn host_end(_: *mut c_void) -> HRESULT {
         0
     }
 
@@ -1012,7 +1034,7 @@ mod tests {
         _: *mut c_void,
         buffer: *mut *mut u8,
         bytes: *mut u32,
-    ) -> Hresult {
+    ) -> HRESULT {
         // SAFETY: the caller's out parameters.
         unsafe {
             *buffer = HOST_BUFFER.load(Ordering::SeqCst) as *mut u8;
@@ -1203,7 +1225,7 @@ mod tests {
             assert!(hook.install(this, 3, our_get as *const () as usize));
             assert!(hook.install(this, 3, our_get as *const () as usize));
             assert_eq!(slot(this, 3), our_get as *const () as usize);
-            assert_eq!(hook.original(this), Some(host_get as *const () as usize));
+            assert_eq!(hook.address(this), Some(host_get as *const () as usize));
         }
         assert_eq!(hook.0.read().unwrap().len(), 1);
     }

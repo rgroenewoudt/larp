@@ -78,11 +78,7 @@ impl HostPolicy {
         if !self.allows(dll) {
             return None;
         }
-        let address = imp::resolve(dll, symbol)?;
-        if let ImportSymbol::Name { name, .. } = symbol {
-            return Some(crate::loudness_eq::import(name, address));
-        }
-        Some(address)
+        imp::resolve(dll, symbol)
     }
 }
 
