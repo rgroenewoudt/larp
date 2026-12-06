@@ -17275,7 +17275,7 @@ impl Host {
                         u64::from(width) << 32 | u64::from(height),
                         Ordering::Relaxed,
                     );
-                    crate::hdr::apply_swap_chain(&p.swap_chain, format);
+                    crate::hdr::new_swap_chain();
                     tracing::info!(
                         width,
                         height,
@@ -17291,6 +17291,7 @@ impl Host {
                 }
             }
         }
+        crate::hdr::show_color_space(&p.swap_chain, format, frame);
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
@@ -17544,7 +17545,7 @@ impl Host {
                     .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                     .cast::<IDXGISwapChain3>()?,
             };
-            crate::hdr::apply_swap_chain(&swap_chain, format);
+            crate::hdr::new_swap_chain();
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
             // its buffers are made again for the screen; ours follow the
