@@ -168,7 +168,7 @@ pub(super) const STARTS: &[Start] = &[
         key: "loudness_eq",
         store: Store::Menu,
         values: &[("off", "menu.choice.off"), ("low", "menu.choice.low"), ("medium", "menu.choice.medium"), ("high", "menu.choice.high")],
-        first: Some("LARP_LOUDNESS_EQ"),
+        first: None,
     },
     Start {
         key: "display_mode",

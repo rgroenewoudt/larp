@@ -30,7 +30,7 @@ macro_rules! assert_layout {
 
 pub mod firstperson;
 mod host;
-mod loudness_eq;
+pub mod loudness_eq;
 pub mod mousehook;
 pub mod modules;
 pub mod inputnames;
