@@ -1124,6 +1124,9 @@ pub fn landed(into: Destination, ok: bool) {
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
+            if d.upload.is_some() && mips_precreate_enabled() {
+                let _ = hosted.texture(crate::texevents::Maker::Thread);
+            }
             (id, d, shape, new, origin)
         }
     };
@@ -1897,6 +1900,21 @@ fn kept_limit(target: Option<u64>, cap: Option<u64>) -> u64 {
     }
 }
 
+/// `LARP_MIPS_PRECREATE` (default ON): pre-create host D3D12 textures for
+/// mip handles and loaded handles on the detiling worker (`dstorage` / placing
+/// thread) with no locks held, instead of synchronously on `Host::submit`
+/// (`mips_send`).
+fn mips_precreate_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_precreate_flag(std::env::var("LARP_MIPS_PRECREATE").ok().as_deref()))
+}
+
+fn parse_precreate_flag(value: Option<&str>) -> bool {
+    value
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+        .unwrap_or(true)
+}
+
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
 fn kept_cap() -> Option<u64> {
     static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -1916,7 +1934,18 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, parse_kept_cap};
+    use super::{kept_limit, parse_kept_cap, parse_precreate_flag};
+
+    #[test]
+    fn mips_precreate_flag_defaults_on_and_respects_disable() {
+        assert!(parse_precreate_flag(None));
+        assert!(parse_precreate_flag(Some("1")));
+        assert!(parse_precreate_flag(Some("true")));
+        assert!(!parse_precreate_flag(Some("0")));
+        assert!(!parse_precreate_flag(Some(" false ")));
+        assert!(!parse_precreate_flag(Some("OFF")));
+        assert!(!parse_precreate_flag(Some("no")));
+    }
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
@@ -2301,6 +2330,9 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 // set, from the bytes where the layout puts them.
                 let mips = shape.layout().desc.mips;
                 let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
+                if d.upload.is_some() && mips_precreate_enabled() {
+                    let _ = hosted.texture(crate::texevents::Maker::Thread);
+                }
                 let layout = shape.layout();
                 let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
                 let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
@@ -2566,6 +2598,9 @@ fn run_detile(job: &Job) {
         return;
     }
     let d = detile(&job.shape, &job.hosted, (0, job.mips), 0, &job.bytes, false, None, LOADED_BYTES, false);
+    if d.upload.is_some() && mips_precreate_enabled() {
+        let _ = job.hosted.texture(crate::texevents::Maker::Thread);
+    }
     let layout = job.shape.layout();
     let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
     let missing = (job.mips * slices) as usize - d.done.len().min((job.mips * slices) as usize);
