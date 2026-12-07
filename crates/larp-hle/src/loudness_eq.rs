@@ -1215,6 +1215,66 @@ mod tests {
         assert_eq!(a[0] / 0.01, b[0] / -0.005);
     }
 
+    /// The time one update takes on the audio thread, per sample format and
+    /// object count, for 10 ms buffers at 48 kHz:
+    /// `cargo test --release -p larp-hle loudness_eq_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn loudness_eq_cost() {
+        const RATE: u32 = 48000;
+        const FRAMES: usize = 480;
+        const UPDATES: u32 = 20_000;
+        let block = FRAMES as f64 / f64::from(RATE);
+        for sample in [Sample::F32, Sample::I16] {
+            for objects in [1, 8, 32] {
+                let source: Vec<Vec<u8>> = (0..objects)
+                    .map(|o| {
+                        (0..FRAMES)
+                            .flat_map(|i| {
+                                let v = 0.05 * ((i + 37 * o) as f32 * 0.03).sin();
+                                match sample {
+                                    Sample::F32 => v.to_le_bytes().to_vec(),
+                                    Sample::I16 => ((v * 32767.0) as i16).to_le_bytes().to_vec(),
+                                }
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let mut buffers: Vec<Vec<u64>> = (0..objects)
+                    .map(|_| vec![0u64; FRAMES * sample.bytes() / 8])
+                    .collect();
+                let list: Vec<(usize, usize)> = buffers
+                    .iter_mut()
+                    .map(|b| (b.as_mut_ptr() as usize, FRAMES * sample.bytes()))
+                    .collect();
+                let format = Format {
+                    sample,
+                    channels: 1,
+                    rate: RATE,
+                };
+                let mut l = Leveler::new(format, HIGH);
+                let mut spent = Duration::ZERO;
+                for _ in 0..UPDATES {
+                    for (&(at, len), s) in list.iter().zip(&source) {
+                        // SAFETY: the buffer's own bytes, as long as `s`.
+                        unsafe { std::ptr::copy_nonoverlapping(s.as_ptr(), at as *mut u8, len) };
+                    }
+                    let start = Instant::now();
+                    // SAFETY: the buffers' own bytes.
+                    unsafe { l.update(std::hint::black_box(&list)) };
+                    spent += start.elapsed();
+                }
+                let per = spent / UPDATES;
+                let share = per.as_secs_f64() / block * 100.0;
+                println!(
+                    "{sample:?} {objects:>2} objects x {FRAMES} frames: {:>7.2} us per update, {share:.3}% of its {:.0} ms",
+                    per.as_secs_f64() * 1e6,
+                    block * 1e3,
+                );
+            }
+        }
+    }
+
     unsafe extern "system" fn host_get(_: *mut c_void) -> u32 {
         7
     }
