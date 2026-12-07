@@ -1,5 +1,5 @@
-//! `LARP_LOUDNESS_EQ`: loudness equalization of the title's sound on its
-//! way out, `low`, `medium` or `high`; unset or `off` leave it as it is.
+//! Loudness equalization of the title's sound on its way out, as chosen in
+//! the `F10` menu: `low`, `medium` or `high`; `off` leaves it as it is.
 //!
 //! Quiet sound is raised toward the preset's target level, by at most its
 //! boost. Loud sound is not raised past a ceiling just below full scale,
@@ -24,6 +24,7 @@
 
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -95,21 +96,29 @@ struct Preset {
     target_db: f32,
 }
 
+static PRESET: OnceLock<Option<Preset>> = OnceLock::new();
+
+/// Takes the preset chosen in the `F10` menu's own file beside `settings`,
+/// for this run; before the modules are made.
+pub fn configure(settings: &Path) {
+    let text = crate::settings::menu_value(settings, "loudness_eq").unwrap_or_default();
+    let preset = match parse_preset(&text) {
+        Ok(Some(preset)) => {
+            tracing::info!(?preset, "loudness eq asked for");
+            Some(preset)
+        }
+        Ok(None) => None,
+        Err(()) => {
+            tracing::warn!(value = %text, "loudness eq: expected off, low, medium or high");
+            None
+        }
+    };
+    let _ = PRESET.set(preset);
+}
+
 /// The preset asked for, `None` when the sound is left as it is.
 fn preset() -> Option<Preset> {
-    static PRESET: OnceLock<Option<Preset>> = OnceLock::new();
-    *PRESET.get_or_init(|| {
-        let text = std::env::var("LARP_LOUDNESS_EQ").ok()?;
-        let preset = parse_preset(&text);
-        match preset {
-            Ok(Some(preset)) => tracing::info!(?preset, "loudness eq asked for"),
-            Ok(None) => {}
-            Err(()) => {
-                tracing::warn!(value = %text, "LARP_LOUDNESS_EQ: expected low, medium or high")
-            }
-        }
-        preset.ok().flatten()
-    })
+    PRESET.get().copied().flatten()
 }
 
 fn parse_preset(text: &str) -> Result<Option<Preset>, ()> {
