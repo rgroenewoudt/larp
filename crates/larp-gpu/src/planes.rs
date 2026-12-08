@@ -451,6 +451,25 @@ fn viewport(size: [u32; 2], over: Option<&ID3D12Resource>) -> (D3D12_VIEWPORT, b
     (vp, window_viewport.is_some())
 }
 
+/// Records the draw of one interface `plane`, viewed as `viewed`, into
+/// `back` as [`record_planes`] draws the planes over the scene: blended
+/// over what it holds (`blend`) or in place of it. False if nothing was
+/// drawn.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_over(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+    blend: bool,
+) -> bool {
+    let flags = if crate::hdr::hdr_active() { 2 } else { 0 };
+    draw(host, list, back, size, format, [(plane, viewed); 2], blend, flags)
+}
+
 /// Records the draw of `planes` (`t0`, and `t1` for a composed draw, each
 /// with the format it is viewed as) over all of `back` with `flags` (the
 /// shader's), blended over what it holds (`blend`) or in place of it, as
