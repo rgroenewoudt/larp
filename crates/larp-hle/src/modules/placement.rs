@@ -234,6 +234,7 @@ fn better() -> Option<u64> {
 enum Mode {
     Fast,
     Title,
+    Spread,
     Free,
 }
 
@@ -249,11 +250,12 @@ fn mode() -> Mode {
     })
 }
 
-/// `LARP_CORES` (`fast`, `title` or `free`), as [`larp_core::switch::word`]
+/// `LARP_CORES` (`fast`, `title`, `spread` or `free`), as [`larp_core::switch::word`]
 /// reads it: anything else is [`Mode::Fast`].
 fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
-    match larp_core::switch::word_in("LARP_CORES", value, &["fast", "title", "free"]) {
+    match larp_core::switch::word_in("LARP_CORES", value, &["fast", "title", "spread", "free"]) {
         Some("title") => Mode::Title,
+        Some("spread") => Mode::Spread,
         Some("free") => Mode::Free,
         _ => Mode::Fast,
     }
@@ -477,6 +479,93 @@ fn placed(mask: u64) -> Placed {
     }
 }
 
+/// Logical processors ordered fastest efficiency class first, taking each
+/// physical core's first logical processor before any core's SMT sibling.
+fn spread_logical_order(cores: &[(u8, u64)]) -> Vec<u8> {
+    let mut sorted: Vec<(u8, u64)> = cores.iter().copied().filter(|&(_, mask)| mask != 0).collect();
+    sorted.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.trailing_zeros().cmp(&b.1.trailing_zeros())));
+
+    let mut order = Vec::new();
+    let mut remaining: Vec<u64> = sorted.into_iter().map(|(_, mask)| mask).collect();
+    loop {
+        let mut pushed = false;
+        for mask in &mut remaining {
+            if *mask != 0 {
+                let bit = mask.trailing_zeros() as u8;
+                order.push(bit);
+                *mask &= *mask - 1;
+                pushed = true;
+            }
+        }
+        if !pushed {
+            break;
+        }
+    }
+    order
+}
+
+fn remap_spread_mask(mask: u64, order: &[u8]) -> u64 {
+    let mut out = 0u64;
+    for i in 0..u64::BITS as usize {
+        if mask & (1u64 << i) == 0 {
+            continue;
+        }
+        let to = order.get(i).map_or(i, |&p| p as usize);
+        if to < u64::BITS as usize {
+            out |= 1u64 << to;
+        }
+    }
+    out
+}
+
+fn spread_order() -> Option<&'static [u8]> {
+    static ORDER: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    ORDER
+        .get_or_init(|| match classed_cores() {
+            Ok(cores) => {
+                let order = spread_logical_order(&cores);
+                if order.is_empty() {
+                    tracing::info!(
+                        "thread placement: LARP_CORES=spread found no processors in group 0; \
+                         the title's placement of its threads is not passed on"
+                    );
+                    return None;
+                }
+                tracing::info!(
+                    order = ?order,
+                    "thread placement: LARP_CORES=spread maps console processors across distinct physical cores first"
+                );
+                Some(order)
+            }
+            Err(why) => {
+                tracing::info!(
+                    "thread placement: LARP_CORES=spread could not read host cores ({}); \
+                     the title's placement of its threads is not passed on",
+                    match why {
+                        NoCores::NotTold => "it would not describe its cores".to_owned(),
+                        NoCores::Groups => "its processors are in more than one group".to_owned(),
+                        NoCores::Few(cores) => format!("it has {cores} cores of its fastest kind"),
+                    }
+                );
+                None
+            }
+        })
+        .as_deref()
+}
+
+fn placed_spread(mask: u64) -> Placed {
+    if mask == 0 || mask >> CONSOLE_PROCESSORS != 0 {
+        return Placed::AsItIs;
+    }
+    match spread_order() {
+        Some(order) => {
+            let mapped = remap_spread_mask(mask, order);
+            if mapped != 0 { Placed::Host(mapped) } else { Placed::Dropped }
+        }
+        None => Placed::Dropped,
+    }
+}
+
 /// Says each mask of console processors the title places threads with once,
 /// with what became of it.
 fn said(mask: u64, host: Option<u64>, done: bool) {
@@ -510,7 +599,11 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
     // SAFETY: the title passes a `GROUP_AFFINITY`.
     let asked = unsafe { affinity.read_unaligned() };
-    let placed = if mode() == Mode::Title { placed(asked.mask as u64) } else { Placed::Dropped };
+    let placed = match mode() {
+        Mode::Title => placed(asked.mask as u64),
+        Mode::Spread => placed_spread(asked.mask as u64),
+        _ => Placed::Dropped,
+    };
     match placed {
         Placed::AsItIs => set(thread, affinity, previous),
         Placed::Host(mask) => {
@@ -557,6 +650,7 @@ mod tests {
         assert_eq!(parse_mode(None), Mode::Fast, "unset");
         assert_eq!(mode("fast"), Mode::Fast);
         assert_eq!(mode("title"), Mode::Title);
+        assert_eq!(mode("spread"), Mode::Spread);
         assert_eq!(mode("free"), Mode::Free);
         assert_eq!(mode("FREE"), Mode::Free);
         assert_eq!(mode(" Title\r"), Mode::Title);
