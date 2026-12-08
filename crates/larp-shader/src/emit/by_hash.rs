@@ -757,6 +757,14 @@ mod tests {
     /// The tables are grouped by program family, not sorted; lookups and [`rules_for`] do not
     /// depend on the order.
     #[test]
+    fn ssr_ray_pre_passes_run_wave_wide() {
+        // #2935: their stripped forms leave 4x4 squares in reflections on paint and glass.
+        for h in [0x7168_dd78_1ca7_efb9, 0xd2b1_69b8_2f67_ec5b] {
+            assert_eq!(rule_of(h), Some(Rule::WaveWide), "{h:016x}");
+        }
+    }
+
+    #[test]
     fn tables_name_each_program_once() {
         let tables: [(&str, Vec<u64>); 12] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
