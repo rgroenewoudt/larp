@@ -940,6 +940,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "top-right" => Some("top-right"),
             "bottom-left" => Some("bottom-left"),
             "bottom-right" => Some("bottom-right"),
+            "below-status-bars" => Some("below-status-bars"),
             _ => None,
         }),
         ("panel_opacity", "LARP_PANEL_OPACITY", |v| match v {
