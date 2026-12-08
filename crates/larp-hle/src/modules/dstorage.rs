@@ -23,7 +23,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -1235,17 +1234,21 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // faults into the guard like the title's own writes.
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
-        let bytes = if options & MEMORY_SOURCE == 0 {
-            let mut data = vec![0; size];
-            read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
-            Some(data)
-        } else { None };
-        return stats::timed(Phase::Write, || {
-            into_destination(request, into, size, |out| {
-                if let Some(data) = &bytes { out.copy_from_slice(data); }
-                else { read_into(request, out)?; }
-                Ok(size)
+        if options & MEMORY_SOURCE == 0 {
+            let mut scratch = Scratch::take(&SOURCE_SCRATCH, size);
+            let read = read_into(request, scratch.as_mut_slice())
+                .map_err(|hr| fail(hr, "reading the plain source"))?;
+            return stats::timed(Phase::Write, || {
+                into_destination(request, into, read, |out| {
+                    out.copy_from_slice(&scratch.as_slice()[..read]);
+                    Ok(read)
+                })
             })
+            .map(|()| Served::Plain)
+            .map_err(|hr| fail(hr, "copying"));
+        }
+        return stats::timed(Phase::Write, || {
+            into_destination(request, into, size, |out| read_into(request, out))
         })
         .map(|()| Served::Plain)
         .map_err(|hr| fail(hr, "copying"));
@@ -1259,9 +1262,10 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         let bytes = stored.bytes();
         if store::check() {
             let mut decoded = vec![0; size];
-            let n = unpacked_source(request, bc)
-                .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
-                .ok();
+            let n = with_unpacked_source(request, bc, |source| {
+                unpack(request, bc, tables, source, &mut decoded)
+            })
+            .ok();
             wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
         }
         let n = bytes.len().min(size);
@@ -1273,20 +1277,22 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         })?;
         return Ok(Served::Stored);
     }
-    let source = unpacked_source(request, bc)?;
-    let mut kept = None;
-    stats::timed(Phase::Write, || {
-        into_destination(request, into, size, |out| {
-            let n = unpack(request, bc, tables, &source, out)?;
-            if let Some(wanted) = &wanted {
-                kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
-            }
-            Ok(n)
-        })
+    with_unpacked_source(request, bc, |source| {
+        let mut kept = None;
+        stats::timed(Phase::Write, || {
+            into_destination(request, into, size, |out| {
+                let n = unpack(request, bc, tables, source, out)?;
+                if let Some(wanted) = &wanted {
+                    kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
+                }
+                Ok(n)
+            })
+        })?;
+        if let (Some(wanted), Some(kept)) = (wanted, kept) {
+            wanted.put(kept);
+        }
+        Ok(())
     })?;
-    if let (Some(wanted), Some(kept)) = (wanted, kept) {
-        wanted.put(kept);
-    }
     tracing::trace!(
         options = format_args!("{options:#x}"),
         offset = request.offset,
@@ -1309,17 +1315,104 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
         .as_ref()
 }
 
-/// A compressed request's source as the last stage takes it: read, and
-/// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
-    let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
-    if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
-        packed.truncate(n);
-        return Ok(Cow::Owned(packed));
+/// Largest thread-local source/intermediate scratch buffer retained between
+/// requests (#1549).
+const SCRATCH_RETAIN_CAP: usize = 16 << 20;
+
+thread_local! {
+    static SOURCE_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static INTERMEDIATE_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Reusable thread-local byte scratch for file reads and ZLIB intermediates.
+/// Outlier allocations above [`SCRATCH_RETAIN_CAP`] are never retained in TLS.
+struct Scratch {
+    slot: &'static std::thread::LocalKey<std::cell::RefCell<Vec<u8>>>,
+    buf: Vec<u8>,
+    len: usize,
+}
+
+impl Scratch {
+    fn take(slot: &'static std::thread::LocalKey<std::cell::RefCell<Vec<u8>>>, len: usize) -> Self {
+        if len == 0 {
+            return Self { slot, buf: Vec::new(), len: 0 };
+        }
+        if len > SCRATCH_RETAIN_CAP {
+            return Self { slot, buf: vec![0; len], len };
+        }
+        let mut buf = slot
+            .try_with(|cell| cell.try_borrow_mut().ok().map(|mut v| std::mem::take(&mut *v)))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if buf.len() < len {
+            if buf.capacity() < len {
+                let target = len.next_power_of_two().min(SCRATCH_RETAIN_CAP);
+                buf.reserve_exact(target - buf.len());
+            }
+            buf.resize(len, 0);
+        }
+        Self { slot, buf, len }
     }
-    Ok(source)
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.buf[..self.len]
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.buf);
+        if buf.capacity() <= SCRATCH_RETAIN_CAP && !buf.is_empty() {
+            let _ = self.slot.try_with(|cell| {
+                if let Ok(mut held) = cell.try_borrow_mut()
+                    && buf.capacity() >= held.capacity()
+                {
+                    *held = buf;
+                }
+            });
+        }
+    }
+}
+
+/// Runs `f` on a compressed request's source as the last stage takes it:
+/// borrowed from memory or read into [`SOURCE_SCRATCH`], and with zlib before
+/// BCPack (the console's order) inflated into [`INTERMEDIATE_SCRATCH`] using
+/// the exact inflated byte count.
+fn with_unpacked_source<R>(
+    request: &Request,
+    bc: u8,
+    f: impl FnOnce(&[u8]) -> Result<R, HRESULT>,
+) -> Result<R, HRESULT> {
+    let source_size = request.source_size as usize;
+    let zlib_before_bcpack = bc != 0 && request.options & ZLIB != 0;
+    if request.options & MEMORY_SOURCE != 0 {
+        // SAFETY: the title's source holds `source_size` bytes until completion.
+        let source = unsafe { std::slice::from_raw_parts(request.source.cast(), source_size) };
+        if !zlib_before_bcpack {
+            return f(source);
+        }
+        let intermediate_size = request.intermediate_size as usize;
+        let mut packed = Scratch::take(&INTERMEDIATE_SCRATCH, intermediate_size);
+        let n = inflate(source, packed.as_mut_slice()).map_err(|hr| fail(request, hr, "zlib"))?;
+        return f(&packed.as_slice()[..n]);
+    }
+    let mut src_scratch = Scratch::take(&SOURCE_SCRATCH, source_size);
+    let read = read_into(request, src_scratch.as_mut_slice())
+        .map_err(|hr| fail(request, hr, "reading the source"))?;
+    if !zlib_before_bcpack {
+        return f(&src_scratch.as_slice()[..read]);
+    }
+    let intermediate_size = request.intermediate_size as usize;
+    let mut packed = Scratch::take(&INTERMEDIATE_SCRATCH, intermediate_size);
+    let n = inflate(&src_scratch.as_slice()[..read], packed.as_mut_slice())
+        .map_err(|hr| fail(request, hr, "zlib"))?;
+    drop(src_scratch);
+    f(&packed.as_slice()[..n])
 }
 
 /// The last stage into `out` (the destination's size): BCPack with
@@ -1408,32 +1501,17 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
-/// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
-    let _zone = larp_tracy::zone!("dstorage: read the source");
-    let size = request.source_size as usize;
-    if request.options & MEMORY_SOURCE != 0 {
-        // SAFETY: the title's source holds `size` bytes until completion.
-        let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
-    }
-    let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
-}
-
-/// Fills `out` (the source size) from the request's file or memory.
-fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
+/// Fills `out` from the request's file or memory, returning the exact byte count read.
+fn read_into(request: &Request, out: &mut [u8]) -> Result<usize, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read");
     stats::timed(Phase::Read, || read_from(request, out))
 }
 
-fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
+fn read_from(request: &Request, out: &mut [u8]) -> Result<usize, HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `out.len()` bytes until completion.
         out.copy_from_slice(unsafe { std::slice::from_raw_parts(request.source.cast(), out.len()) });
-        return Ok(());
+        return Ok(out.len());
     }
     // SAFETY: a file object we created; the title keeps it open.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
@@ -1442,7 +1520,7 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let mut done = 0;
     let read = loop {
         if done == out.len() {
-            break Ok(());
+            break Ok(done);
         }
         match file.seek_read(&mut out[done..], request.offset + done as u64) {
             Ok(0) => break Err(END_OF_FILE),
@@ -1603,7 +1681,7 @@ mod queue_tests {
             name: std::ptr::null(),
         };
         let mut out = [0u8; 16];
-        assert_eq!(read_from(&request, &mut out), Ok(()));
+        assert_eq!(read_from(&request, &mut out), Ok(out.len()));
         assert_eq!(out[..], bytes[40..56]);
         let mut past = [0u8; 32];
         assert_eq!(read_from(&request, &mut past), Err(END_OF_FILE));
@@ -1630,7 +1708,7 @@ mod queue_tests {
                 name: std::ptr::null(),
             };
             let mut out = [0u8; 16];
-            assert_eq!(read_from(&request, &mut out), Ok(()));
+            assert_eq!(read_from(&request, &mut out), Ok(out.len()));
             assert_eq!(out[..], bytes[8..24]);
             // A reopened handle is kept for the next read; none is opened otherwise.
             // SAFETY: created above and not shared.
@@ -1677,7 +1755,7 @@ mod queue_tests {
         };
         for _ in 0..2 {
             let mut out = [0u8; 16];
-            assert_eq!(read_from(&request(48), &mut out), Ok(()));
+            assert_eq!(read_from(&request(48), &mut out), Ok(out.len()));
             assert_eq!(out[..], bytes[48..64]);
             assert_eq!(read_from(&request(56), &mut out), Err(END_OF_FILE));
         }
@@ -2226,5 +2304,122 @@ mod queue_tests {
         );
         larp_gpu::mips::release(handle);
         release(q);
+    }
+
+    fn zlib_compress(data: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; data.len() + 64];
+        let mut deflate = zlib_rs::Deflate::new(6, true, 15);
+        let status = deflate
+            .compress(data, &mut out, zlib_rs::DeflateFlush::Finish)
+            .expect("deflate");
+        assert_eq!(status, zlib_rs::Status::StreamEnd);
+        out.truncate(deflate.total_out() as usize);
+        out
+    }
+
+    #[test]
+    fn scratch_reuses_source_and_intermediate_within_cap_and_bounds_slices() {
+        SOURCE_SCRATCH.with(|c| *c.borrow_mut() = Vec::new());
+        INTERMEDIATE_SCRATCH.with(|c| *c.borrow_mut() = Vec::new());
+
+        let temp_path = std::env::temp_dir().join(format!(
+            "larp-dstorage-scratch-{}-{:?}.bin",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let large_bytes = vec![0xAAu8; 4096];
+        std::fs::write(&temp_path, &large_bytes).expect("write temp file");
+        let file = std::fs::File::open(&temp_path).expect("open temp file");
+        let file_obj = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, None, None))
+            .cast::<Instance<File>>();
+
+        // 1. Plain file read: grows SOURCE_SCRATCH, then reuses without exposing trailing bytes.
+        let mut dst = vec![0u8; 4096];
+        let req_large = Request {
+            options: 0,
+            destination: dst.as_mut_ptr().cast(),
+            _page_offset: 0,
+            destination_size: 4096,
+            source: file_obj.cast(),
+            offset: 0,
+            source_size: 4096,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        assert!(matches!(execute(&req_large, Some(&Destination::Title)), Ok(Served::Plain)));
+        assert_eq!(dst, large_bytes);
+        let (ptr1, cap1) = SOURCE_SCRATCH.with(|c| {
+            let b = c.borrow();
+            (b.as_ptr() as usize, b.capacity())
+        });
+
+        // Shorter file read into a differently-patterned prefix leaves trailing scratch bytes untouched.
+        let small_bytes = vec![0x55u8; 512];
+        std::fs::write(&temp_path, &small_bytes).expect("rewrite temp file");
+        let mut dst_small = vec![0u8; 512];
+        let req_small = Request {
+            destination: dst_small.as_mut_ptr().cast(),
+            destination_size: 512,
+            source_size: 512,
+            ..req_large
+        };
+        assert!(matches!(execute(&req_small, Some(&Destination::Title)), Ok(Served::Plain)));
+        assert_eq!(dst_small, small_bytes);
+        let (ptr2, cap2) = SOURCE_SCRATCH.with(|c| {
+            let b = c.borrow();
+            (b.as_ptr() as usize, b.capacity())
+        });
+        assert_eq!(ptr1, ptr2, "steady-state SOURCE_SCRATCH allocation must be reused");
+        assert_eq!(cap1, cap2);
+
+        // 2. ZLIB + BCPack intermediate: oversized intermediate_size must only expose exact inflated bytes.
+        let first_payload = vec![0x7Eu8; 1024];
+        let first_zlib = zlib_compress(&first_payload);
+        let req_z1 = Request {
+            options: MEMORY_SOURCE | ZLIB | BCPACK,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            destination_size: 1024,
+            source: first_zlib.as_ptr().cast(),
+            offset: 0,
+            source_size: first_zlib.len() as u32,
+            intermediate_size: 2048,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        let seen1 = with_unpacked_source(&req_z1, 1, |s| Ok(s.to_vec())).expect("first inflate");
+        assert_eq!(seen1, first_payload);
+        let inter_ptr1 = INTERMEDIATE_SCRATCH.with(|c| c.borrow().as_ptr() as usize);
+
+        let second_payload = vec![0x23u8; 256];
+        let second_zlib = zlib_compress(&second_payload);
+        let req_z2 = Request {
+            options: MEMORY_SOURCE | ZLIB | BCPACK,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            destination_size: 256,
+            source: second_zlib.as_ptr().cast(),
+            offset: 0,
+            source_size: second_zlib.len() as u32,
+            intermediate_size: 1024,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        let seen2 = with_unpacked_source(&req_z2, 1, |s| Ok(s.to_vec())).expect("second inflate");
+        assert_eq!(seen2, second_payload);
+        let inter_ptr2 = INTERMEDIATE_SCRATCH.with(|c| c.borrow().as_ptr() as usize);
+        assert_eq!(inter_ptr1, inter_ptr2, "INTERMEDIATE_SCRATCH must reuse buffer across requests");
+
+        // 3. Outlier (> SCRATCH_RETAIN_CAP) must not inflate retained TLS capacities.
+        {
+            let _outlier_src = Scratch::take(&SOURCE_SCRATCH, SCRATCH_RETAIN_CAP + 4096);
+            let _outlier_int = Scratch::take(&INTERMEDIATE_SCRATCH, SCRATCH_RETAIN_CAP + 4096);
+        }
+        assert!(SOURCE_SCRATCH.with(|c| c.borrow().capacity()) <= SCRATCH_RETAIN_CAP);
+        assert!(INTERMEDIATE_SCRATCH.with(|c| c.borrow().capacity()) <= SCRATCH_RETAIN_CAP);
+
+        release(file_obj);
+        let _ = std::fs::remove_file(&temp_path);
     }
 }

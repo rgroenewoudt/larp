@@ -288,8 +288,17 @@ pub fn old_bc7_reading() -> bool {
 
 const MAX_RETAINED_RECORDS: usize = 8 << 20;
 
+struct HistoryScratch {
+    plain: Option<Box<[Plain; HISTORY]>>,
+    bc6: Option<Box<[(Bc6Ep, Bc6Ix); HISTORY]>>,
+    bc7: Option<Box<[(Bc7Ep, Bc7Ix); HISTORY]>>,
+}
+
 thread_local! {
     static RECORDS: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static HISTORY_SCRATCH: RefCell<HistoryScratch> = const {
+        RefCell::new(HistoryScratch { plain: None, bc6: None, bc7: None })
+    };
 }
 
 /// Unpacks `src` (BC number `bc`, 1 and 3-7) into `dst`, whose length gives
@@ -578,30 +587,36 @@ const BC4: Widths = widths([8, 8, 0, 0, 0, 0, 0, 0], 16, 0, false);
 const BC5: Widths = widths([8, 8, 8, 8, 0, 0, 0, 0], 32, 0, true);
 
 fn plain<'a>(
-    records: impl Iterator<Item = &'a [u8]>,
+    records: impl ExactSizeIterator<Item = &'a [u8]>,
     out: impl Iterator<Item = &'a mut [u8]>,
     dictionary: &[Plain],
     w: &Widths,
     residual: impl Fn(&[u8]) -> Plain,
     pack: fn(&Plain, &mut [u8]),
 ) -> Result<(), Error> {
-    let mut history = vec![Plain::default(); HISTORY];
     let zero = Plain::default();
-    for (i, (s, block)) in records.zip(out).enumerate() {
-        let (ep_ref, ix_ref) = references(s, w.paired);
-        let ep_ref = &pick(i, ep_ref, &history, dictionary, &zero).ep;
-        let ix_ref = &pick(i, ix_ref, &history, dictionary, &zero).ix;
-        let mut v = residual(s);
-        for ((v, r), bits) in v.ep.iter_mut().zip(ep_ref).zip(w.ep) {
-            *v = v.wrapping_add(*r) & ((1u16 << bits) - 1) as u8;
+    let count = records.len().min(HISTORY);
+    HISTORY_SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        let buf = scratch.plain.get_or_insert_with(|| Box::new([zero; HISTORY]));
+        let history = &mut buf[..count];
+        history.fill(zero);
+        for (i, (s, block)) in records.zip(out).enumerate() {
+            let (ep_ref, ix_ref) = references(s, w.paired);
+            let ep_ref = &pick(i, ep_ref, history, dictionary, &zero).ep;
+            let ix_ref = &pick(i, ix_ref, history, dictionary, &zero).ix;
+            let mut v = residual(s);
+            for ((v, r), bits) in v.ep.iter_mut().zip(ep_ref).zip(w.ep) {
+                *v = v.wrapping_add(*r) & ((1u16 << bits) - 1) as u8;
+            }
+            for ((v, r), bits) in v.ix.iter_mut().zip(ix_ref).zip(w.ix) {
+                *v = v.wrapping_add(*r) & ((1u8 << bits) - 1);
+            }
+            history[i % HISTORY] = v;
+            pack(&v, block);
         }
-        for ((v, r), bits) in v.ix.iter_mut().zip(ix_ref).zip(w.ix) {
-            *v = v.wrapping_add(*r) & ((1u8 << bits) - 1);
-        }
-        history[i % HISTORY] = v;
-        pack(&v, block);
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// 2-bit index residuals: one symbol per 2x2 quad.
@@ -809,93 +824,99 @@ fn bc7_precision(ctrl: u16) -> [u8; 4] {
 }
 
 fn bc7<'a>(
-    records: impl Iterator<Item = &'a [u8]>,
+    records: impl ExactSizeIterator<Item = &'a [u8]>,
     out: impl Iterator<Item = &'a mut [u8]>,
     t: &Tables,
 ) -> Result<(), Error> {
-    let mut history = vec![(Bc7Ep::default(), Bc7Ix::default()); HISTORY];
     let zero = (Bc7Ep::default(), Bc7Ix::default());
-    for (i, (s, block)) in records.zip(out).enumerate() {
-        let (ep_ref, ix_ref) = references(s, true);
-        let ctrl = t.ctrl7[usize::from(s[31] & 15) << 5 | usize::from(s[30] & 31)];
-        if ctrl == 0 {
-            return Err(Error("unused BC7 control code"));
-        }
-        let mode = usize::from(ctrl & 7);
-        let subsets = usize::from((ctrl & 0xff) >> 6);
-        let prec = bc7_precision(ctrl);
-        let three = subsets == 3;
-        let or0 = |v: u8| if three { 0 } else { v };
-        let if3 = |v: u8| if three { v } else { 0 };
-        let stored = [
-            [s[4], s[5], s[6], s[7], s[8], s[9], or0(s[10]), or0(s[11])],
-            [
-                s[12],
-                s[13],
-                s[14],
-                s[15],
-                s[16],
-                s[17],
-                or0(s[18]),
-                or0(s[19]),
-            ],
-            [
-                s[20],
-                s[21],
-                if3(s[10]),
-                if3(s[11]),
-                if3(s[18]),
-                if3(s[19]),
-                0,
-                0,
-            ],
-        ];
-        let r = &pick(i, ep_ref, &history, &t.bc7, &zero).0;
-        let mut ep = Bc7Ep {
-            ctrl,
-            ..Default::default()
-        };
-        // Rows the reference lacks build on its first row.
-        let common = subsets.min(usize::from((r.ctrl & 0xff) >> 6));
-        let columns = if prec[3] > 0 { 8 } else { 6 };
-        for c in 0..columns {
-            let p = prec[c / 2];
-            if p == 0 {
-                continue;
+    let count = records.len().min(HISTORY);
+    HISTORY_SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        let buf = scratch.bc7.get_or_insert_with(|| Box::new([zero; HISTORY]));
+        let history = &mut buf[..count];
+        history.fill(zero);
+        for (i, (s, block)) in records.zip(out).enumerate() {
+            let (ep_ref, ix_ref) = references(s, true);
+            let ctrl = t.ctrl7[usize::from(s[31] & 15) << 5 | usize::from(s[30] & 31)];
+            if ctrl == 0 {
+                return Err(Error("unused BC7 control code"));
             }
-            let mask = 0xffffu16 << (16 - p);
-            for (row, st) in stored.iter().enumerate().take(subsets) {
-                let v = st[c];
-                let residual =
-                    (u16::from(v >> 1) ^ (v & 1).wrapping_neg() as i8 as u16) << (16 - p);
-                let base = r.rows[if row < common { row } else { 0 }][c] & mask;
-                ep.rows[row][c] = base.wrapping_add(residual);
+            let mode = usize::from(ctrl & 7);
+            let subsets = usize::from((ctrl & 0xff) >> 6);
+            let prec = bc7_precision(ctrl);
+            let three = subsets == 3;
+            let or0 = |v: u8| if three { 0 } else { v };
+            let if3 = |v: u8| if three { v } else { 0 };
+            let stored = [
+                [s[4], s[5], s[6], s[7], s[8], s[9], or0(s[10]), or0(s[11])],
+                [
+                    s[12],
+                    s[13],
+                    s[14],
+                    s[15],
+                    s[16],
+                    s[17],
+                    or0(s[18]),
+                    or0(s[19]),
+                ],
+                [
+                    s[20],
+                    s[21],
+                    if3(s[10]),
+                    if3(s[11]),
+                    if3(s[18]),
+                    if3(s[19]),
+                    0,
+                    0,
+                ],
+            ];
+            let r = &pick(i, ep_ref, history, &t.bc7, &zero).0;
+            let mut ep = Bc7Ep {
+                ctrl,
+                ..Default::default()
+            };
+            // Rows the reference lacks build on its first row.
+            let common = subsets.min(usize::from((r.ctrl & 0xff) >> 6));
+            let columns = if prec[3] > 0 { 8 } else { 6 };
+            for c in 0..columns {
+                let p = prec[c / 2];
+                if p == 0 {
+                    continue;
+                }
+                let mask = 0xffffu16 << (16 - p);
+                for (row, st) in stored.iter().enumerate().take(subsets) {
+                    let v = st[c];
+                    let residual =
+                        (u16::from(v >> 1) ^ (v & 1).wrapping_neg() as i8 as u16) << (16 - p);
+                    let base = r.rows[if row < common { row } else { 0 }][c] & mask;
+                    ep.rows[row][c] = base.wrapping_add(residual);
+                }
             }
-        }
-        let bits = BC7_INDEX[mode];
-        let rx = &pick(i, ix_ref, &history, &t.bc7, &zero).1;
-        let mut ix = Bc7Ix {
-            bits,
-            ..Default::default()
-        };
-        for (set, offsets) in [[22, 24, 26, 28], [12, 14, 16, 20]].into_iter().enumerate() {
-            if bits[set] == 0 {
-                continue;
-            }
-            for (k, o) in offsets.into_iter().enumerate() {
-                for (b, &byte) in s[o..o + 2].iter().enumerate() {
-                    let pair = nibbles(byte, k < 3);
-                    for (h, &v) in pair.iter().enumerate() {
-                        let p = 4 * k + 2 * b + h;
-                        ix.ix[set][p] = add_index(v, bits[set], rx.ix[set][p], rx.bits[set]);
+            let bits = BC7_INDEX[mode];
+            let rx = &pick(i, ix_ref, history, &t.bc7, &zero).1;
+            let mut ix = Bc7Ix {
+                bits,
+                ..Default::default()
+            };
+            for (set, offsets) in [[22, 24, 26, 28], [12, 14, 16, 20]].into_iter().enumerate() {
+                if bits[set] == 0 {
+                    continue;
+                }
+                for (k, o) in offsets.into_iter().enumerate() {
+                    for (b, &byte) in s[o..o + 2].iter().enumerate() {
+                        let pair = nibbles(byte, k < 3);
+                        for (h, &v) in pair.iter().enumerate() {
+                            let p = 4 * k + 2 * b + h;
+                            ix.ix[set][p] = add_index(v, bits[set], rx.ix[set][p], rx.bits[set]);
+                        }
                     }
                 }
             }
+            history[i % HISTORY] = (ep, ix);
+            bc7_pack(&ep, &ix, prec, block);
         }
-        history[i % HISTORY] = (ep, ix);
-        bc7_pack(&ep, &ix, prec, block);
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn bc7_pack(ep: &Bc7Ep, ix: &Bc7Ix, prec: [u8; 4], out: &mut [u8]) {
@@ -1109,11 +1130,10 @@ fn bc6_index_bits(mode: u8) -> u8 {
 }
 
 fn bc6<'a>(
-    records: impl Iterator<Item = &'a [u8]>,
+    records: impl ExactSizeIterator<Item = &'a [u8]>,
     out: impl Iterator<Item = &'a mut [u8]>,
     dictionary: &[(Bc6Ep, Bc6Ix)],
 ) -> Result<(), Error> {
-    let mut history = vec![(Bc6Ep::default(), Bc6Ix::default()); HISTORY];
     let zero = (
         Bc6Ep::default(),
         Bc6Ix {
@@ -1127,89 +1147,96 @@ fn bc6<'a>(
             acc | u16::from(a >> k & 1) << (2 * k) | u16::from(b >> k & 1) << (2 * k + 1)
         })
     };
-    for (i, (s, block)) in records.zip(out).enumerate() {
-        let (ep_ref, ix_ref) = references(s, true);
-        let mode = s[30].wrapping_add(1);
-        if !(1..=14).contains(&mode) {
-            return Err(Error("BC6H mode out of range"));
-        }
-        let two = mode < 11;
-        let shift = BC6_BITS[usize::from(mode)].map(|b| 16 - u32::from(b));
-        let e0 = [wide(s[4], s[5]), wide(s[6], s[7]), wide(s[8], s[9])].map(z);
-        let e1 = [wide(s[10], s[11]), wide(s[12], s[13]), wide(s[14], s[15])].map(z);
-        let (e2, e3) = if two {
-            (
-                [s[16], s[18], s[20]].map(|v| z(v.into())),
-                [s[17], s[19], s[21]].map(|v| z(v.into())),
-            )
-        } else {
-            (e0, e1)
-        };
-        let r = &pick(i, ep_ref, &history, dictionary, &zero).0;
-        let mut ep = Bc6Ep::default();
-        // Endpoint 0 at the base precision, the others per channel; the
-        // reference is cut by the mask after the sum.
-        let mask = |sh: u32| 0xffffu16 << sh;
-        for ((e, &r), res) in ep.e[0].iter_mut().zip(&r.e[0]).zip(e0) {
-            *e = r.wrapping_add(res << shift[0]) & mask(shift[0]);
-        }
-        for (k, res) in [e1, e2, e3]
-            .iter()
-            .enumerate()
-            .take(if two { 3 } else { 1 })
-        {
-            for c in 0..3 {
-                ep.e[k + 1][c] =
-                    r.e[k + 1][c].wrapping_add(res[c] << shift[1 + c]) & mask(shift[1 + c]);
+    let count = records.len().min(HISTORY);
+    HISTORY_SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        let buf = scratch.bc6.get_or_insert_with(|| Box::new([zero; HISTORY]));
+        let history = &mut buf[..count];
+        history.fill(zero);
+        for (i, (s, block)) in records.zip(out).enumerate() {
+            let (ep_ref, ix_ref) = references(s, true);
+            let mode = s[30].wrapping_add(1);
+            if !(1..=14).contains(&mode) {
+                return Err(Error("BC6H mode out of range"));
             }
-        }
-        if !two {
-            for c in 0..3 {
-                ep.e[2][c] = (ep.e[0][c] >> shift[0]) << shift[1];
-            }
-            ep.e[3] = ep.e[1];
-        }
-        let rx = &pick(i, ix_ref, &history, dictionary, &zero).1;
-        let bits = bc6_index_bits(mode);
-        let mut ix = Bc6Ix {
-            mode,
-            ..Default::default()
-        };
-        for k in 0..8 {
-            for (h, v) in nibbles(s[22 + k], k < 6).into_iter().enumerate() {
-                let p = 2 * k + h;
-                ix.ix[p] = add_index(v, bits, rx.ix[p], bc6_index_bits(rx.mode));
-            }
-        }
-        history[i % HISTORY] = (ep, ix);
-        // Fields: the working value has its top bit flipped.
-        let field = |k: usize, c: usize| {
-            let sh = if k == 0 { shift[0] } else { shift[1 + c] };
-            u64::from((ep.e[k][c] ^ 0x8000) >> sh)
-        };
-        let mut w = Bits::default();
-        let (code, n) = BC6_CODE[usize::from(mode)];
-        w.put(code, n);
-        let part = s[31] & 31;
-        for run in BC6_LAYOUT[usize::from(mode)] {
-            if run.ch == 3 {
-                w.put(part.into(), 5);
+            let two = mode < 11;
+            let shift = BC6_BITS[usize::from(mode)].map(|b| 16 - u32::from(b));
+            let e0 = [wide(s[4], s[5]), wide(s[6], s[7]), wide(s[8], s[9])].map(z);
+            let e1 = [wide(s[10], s[11]), wide(s[12], s[13]), wide(s[14], s[15])].map(z);
+            let (e2, e3) = if two {
+                (
+                    [s[16], s[18], s[20]].map(|v| z(v.into())),
+                    [s[17], s[19], s[21]].map(|v| z(v.into())),
+                )
             } else {
-                w.put(
-                    field(run.ep.into(), run.ch.into()) >> run.first,
-                    run.len.into(),
-                );
+                (e0, e1)
+            };
+            let r = &pick(i, ep_ref, history, dictionary, &zero).0;
+            let mut ep = Bc6Ep::default();
+            // Endpoint 0 at the base precision, the others per channel; the
+            // reference is cut by the mask after the sum.
+            let mask = |sh: u32| 0xffffu16 << sh;
+            for ((e, &r), res) in ep.e[0].iter_mut().zip(&r.e[0]).zip(e0) {
+                *e = r.wrapping_add(res << shift[0]) & mask(shift[0]);
             }
+            for (k, res) in [e1, e2, e3]
+                .iter()
+                .enumerate()
+                .take(if two { 3 } else { 1 })
+            {
+                for c in 0..3 {
+                    ep.e[k + 1][c] =
+                        r.e[k + 1][c].wrapping_add(res[c] << shift[1 + c]) & mask(shift[1 + c]);
+                }
+            }
+            if !two {
+                for c in 0..3 {
+                    ep.e[2][c] = (ep.e[0][c] >> shift[0]) << shift[1];
+                }
+                ep.e[3] = ep.e[1];
+            }
+            let rx = &pick(i, ix_ref, history, dictionary, &zero).1;
+            let bits = bc6_index_bits(mode);
+            let mut ix = Bc6Ix {
+                mode,
+                ..Default::default()
+            };
+            for k in 0..8 {
+                for (h, v) in nibbles(s[22 + k], k < 6).into_iter().enumerate() {
+                    let p = 2 * k + h;
+                    ix.ix[p] = add_index(v, bits, rx.ix[p], bc6_index_bits(rx.mode));
+                }
+            }
+            history[i % HISTORY] = (ep, ix);
+            // Fields: the working value has its top bit flipped.
+            let field = |k: usize, c: usize| {
+                let sh = if k == 0 { shift[0] } else { shift[1 + c] };
+                u64::from((ep.e[k][c] ^ 0x8000) >> sh)
+            };
+            let mut w = Bits::default();
+            let (code, n) = BC6_CODE[usize::from(mode)];
+            w.put(code, n);
+            let part = s[31] & 31;
+            for run in BC6_LAYOUT[usize::from(mode)] {
+                if run.ch == 3 {
+                    w.put(part.into(), 5);
+                } else {
+                    w.put(
+                        field(run.ep.into(), run.ch.into()) >> run.first,
+                        run.len.into(),
+                    );
+                }
+            }
+            let anchor = if two { ANCHOR2[usize::from(part)] } else { 0 };
+            for (p, &v) in ix.ix.iter().enumerate() {
+                let short = p == 0 || p == usize::from(anchor);
+                let v = (v as u16).wrapping_add(1 << (bits - 1));
+                w.put(v.into(), u32::from(bits) - u32::from(short));
+            }
+            block.copy_from_slice(&w.v.to_le_bytes());
         }
-        let anchor = if two { ANCHOR2[usize::from(part)] } else { 0 };
-        for (p, &v) in ix.ix.iter().enumerate() {
-            let short = p == 0 || p == usize::from(anchor);
-            let v = (v as u16).wrapping_add(1 << (bits - 1));
-            w.put(v.into(), u32::from(bits) - u32::from(short));
-        }
-        block.copy_from_slice(&w.v.to_le_bytes());
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -1248,5 +1275,101 @@ mod tests {
         let _ = decode(1, &src, &mut dst[..8 * 8], &tables);
         let cap_second = RECORDS.with(|s| s.borrow().capacity());
         assert_eq!(cap_second, cap_first);
+    }
+
+    #[test]
+    fn history_scratch_is_reused_and_cleared_across_decodes() {
+        let tables = Tables::parse_with(BUILTIN, false).unwrap();
+
+        // 1. Plain (BC1): decode a multi-block stream, poison remaining history slots,
+        // and verify a subsequent smaller decode reuses the allocation and yields identical bytes.
+        let mut rec_bc1 = vec![0u8; 4 * 12];
+        rec_bc1[0..12].copy_from_slice(&[0, 0, 2, 1, 3, 4, 5, 6, 7, 8, 9, 10]);
+        // Block 1 references block 0 (`ep_ref = 1, ix_ref = 1`: `d = 0, ix = 1`, delta = 0).
+        rec_bc1[12..24].copy_from_slice(&[0, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2]);
+        let mut out_bc1_a = vec![0u8; 2 * 8];
+        plain(
+            rec_bc1[..24].chunks_exact(12),
+            out_bc1_a.chunks_exact_mut(8),
+            &tables.bc1,
+            &BC1,
+            |s| bc1_residual(&tables, s),
+            bc1_pack,
+        )
+        .unwrap();
+        let plain_ptr_a = HISTORY_SCRATCH.with(|s| s.borrow().plain.as_ref().unwrap().as_ptr() as usize);
+
+        // Poison slot 0..4 with non-zero state before re-decoding only 2 blocks.
+        HISTORY_SCRATCH.with(|s| {
+            let mut s = s.borrow_mut();
+            let buf = s.plain.as_mut().unwrap();
+            for entry in buf.iter_mut() {
+                entry.ep = [0xAA; 8];
+                entry.ix = [0x55; 32];
+            }
+        });
+        let mut out_bc1_b = vec![0u8; 2 * 8];
+        plain(
+            rec_bc1[..24].chunks_exact(12),
+            out_bc1_b.chunks_exact_mut(8),
+            &tables.bc1,
+            &BC1,
+            |s| bc1_residual(&tables, s),
+            bc1_pack,
+        )
+        .unwrap();
+        let plain_ptr_b = HISTORY_SCRATCH.with(|s| s.borrow().plain.as_ref().unwrap().as_ptr() as usize);
+        assert_eq!(plain_ptr_a, plain_ptr_b, "plain history buffer must be reused");
+        assert_eq!(out_bc1_a, out_bc1_b);
+
+        // 2. BC6: verify pointer reuse and cleared history parity.
+        let mut rec_bc6 = vec![0u8; 2 * 32];
+        rec_bc6[30] = 10; // mode 11 (valid 1..=14)
+        rec_bc6[32 + 2] = 1; // ix_ref = 1
+        rec_bc6[32 + 30] = 10;
+        let mut out_bc6_a = vec![0u8; 2 * 16];
+        bc6(rec_bc6.chunks_exact(32), out_bc6_a.chunks_exact_mut(16), &tables.bc6).unwrap();
+        let bc6_ptr_a = HISTORY_SCRATCH.with(|s| s.borrow().bc6.as_ref().unwrap().as_ptr() as usize);
+        HISTORY_SCRATCH.with(|s| {
+            let mut s = s.borrow_mut();
+            for entry in s.bc6.as_mut().unwrap().iter_mut() {
+                entry.0.e = [[0x1234; 3]; 4];
+                entry.1.mode = 1;
+                entry.1.ix = [7; 16];
+            }
+        });
+        let mut out_bc6_b = vec![0u8; 2 * 16];
+        bc6(rec_bc6.chunks_exact(32), out_bc6_b.chunks_exact_mut(16), &tables.bc6).unwrap();
+        let bc6_ptr_b = HISTORY_SCRATCH.with(|s| s.borrow().bc6.as_ref().unwrap().as_ptr() as usize);
+        assert_eq!(bc6_ptr_a, bc6_ptr_b, "bc6 history buffer must be reused");
+        assert_eq!(out_bc6_a, out_bc6_b);
+
+        // 3. BC7: find a valid control code entry in `tables.ctrl7` and verify reuse + cleared parity.
+        let ctrl_idx = tables.ctrl7.iter().position(|&c| c != 0).expect("valid BC7 ctrl code");
+        let s30 = (ctrl_idx & 31) as u8;
+        let s31 = ((ctrl_idx >> 5) & 15) as u8;
+        let mut rec_bc7 = vec![0u8; 2 * 32];
+        rec_bc7[30] = s30;
+        rec_bc7[31] = s31;
+        rec_bc7[32 + 2] = 1; // ix_ref = 1
+        rec_bc7[32 + 30] = s30;
+        rec_bc7[32 + 31] = s31;
+        let mut out_bc7_a = vec![0u8; 2 * 16];
+        bc7(rec_bc7.chunks_exact(32), out_bc7_a.chunks_exact_mut(16), &tables).unwrap();
+        let bc7_ptr_a = HISTORY_SCRATCH.with(|s| s.borrow().bc7.as_ref().unwrap().as_ptr() as usize);
+        HISTORY_SCRATCH.with(|s| {
+            let mut s = s.borrow_mut();
+            for entry in s.bc7.as_mut().unwrap().iter_mut() {
+                entry.0.ctrl = 0xFFFF;
+                entry.0.rows = [[0xBEEF; 8]; 3];
+                entry.1.bits = [4, 4];
+                entry.1.ix = [[9; 16]; 2];
+            }
+        });
+        let mut out_bc7_b = vec![0u8; 2 * 16];
+        bc7(rec_bc7.chunks_exact(32), out_bc7_b.chunks_exact_mut(16), &tables).unwrap();
+        let bc7_ptr_b = HISTORY_SCRATCH.with(|s| s.borrow().bc7.as_ref().unwrap().as_ptr() as usize);
+        assert_eq!(bc7_ptr_a, bc7_ptr_b, "bc7 history buffer must be reused");
+        assert_eq!(out_bc7_a, out_bc7_b);
     }
 }

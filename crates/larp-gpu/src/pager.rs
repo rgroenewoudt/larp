@@ -558,7 +558,9 @@ impl State {
             self.resting.push((page, order, committed));
             add(RESTED, 1);
         } else {
-            self.decommit(page, committed);
+            if committed > 0 {
+                self.decommit(page, committed);
+            }
             self.buddy.give(page, order);
         }
     }
@@ -651,9 +653,10 @@ impl State {
         Some(self.address(page))
     }
 
-    /// Gives back the block at `address` that was handed out as `kind` for
-    /// `bytes`: its bytes counted, or None (said) if no such block is live.
-    fn unblock(&mut self, address: usize, bytes: u64, kind: Kind, what: &str) -> Option<Block> {
+    /// Validates and detaches the block at `address` from `self.blocks` without
+    /// handing its page back to `self.buddy` yet, preventing address reuse until
+    /// [`finish_unblock`] runs after dependent pieces and RT releases finish.
+    fn begin_unblock(&mut self, address: usize, bytes: u64, kind: Kind, what: &str) -> Option<(u32, Block)> {
         let page = self.page_of(address).filter(|&p| self.address(p) == address);
         let Some((page, b)) = page.and_then(|p| Some((p, *self.blocks.get(&p)?))) else {
             breach(format_args!("{what}: {address:#x}+{bytes:#x} is no block handed out; nothing is given back"));
@@ -669,13 +672,14 @@ impl State {
             return None;
         }
         self.blocks.remove(&page);
-        self.give(page, b.order as usize, b.committed);
         self.counted = self.counted.saturating_sub(round64k(bytes));
-        // The buffers whose memory lies in it have their pieces released, and the
-        // ray-tracing structures named in it end.
-        crate::pieces::released(address, PAGE << b.order);
-        crate::rt::released(address, PAGE << b.order);
-        Some(b)
+        Some((page, b))
+    }
+
+    /// Hands the detached block's pages back to `self.resting` or `self.buddy`
+    /// after `pieces::released` and `rt::released` have completed.
+    fn finish_unblock(&mut self, page: u32, b: Block) {
+        self.give(page, b.order as usize, b.committed);
     }
 
     fn index(&mut self, page: u32, s: Small, on: bool) {
@@ -810,6 +814,41 @@ unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
     unsafe { map.add(16 + 24 * i).cast::<u64>() }
 }
 
+/// Detaches the block under `STATE`, drops `STATE.lock()` while running `release`,
+/// and re-acquires `STATE.lock()` to hand the page back to `self.buddy` (zero
+/// address-reuse races while `STATE` is unlocked).
+fn unblock_with(
+    guard: &mut Option<std::sync::MutexGuard<'static, Option<State>>>,
+    address: usize,
+    bytes: u64,
+    kind: Kind,
+    what: &str,
+    release: impl FnOnce(usize, usize),
+) -> Option<Block> {
+    let (page, b) = guard.as_mut()?.as_mut()?.begin_unblock(address, bytes, kind, what)?;
+    drop(guard.take());
+    release(address, PAGE << b.order);
+    let mut reacquired = state();
+    if let Some(st) = reacquired.as_mut() {
+        st.finish_unblock(page, b);
+    }
+    *guard = Some(reacquired);
+    Some(b)
+}
+
+fn unblock(
+    guard: &mut Option<std::sync::MutexGuard<'static, Option<State>>>,
+    address: usize,
+    bytes: u64,
+    kind: Kind,
+    what: &str,
+) -> Option<Block> {
+    unblock_with(guard, address, bytes, kind, what, |at, len| {
+        crate::pieces::released(at, len);
+        crate::rt::released(at, len);
+    })
+}
+
 /// In place of `xmem_pager_alloc_resource_map(cmds, map)`: every chunk of
 /// the map gets its memory (the destination of each written in the map,
 /// the map's base the first chunk's), or none does. True if they did.
@@ -843,24 +882,30 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         refuse(REFUSED_BUDGET, total);
         return false;
     }
-    let mut g = state();
-    let Some(st) = g.as_mut() else {
+    let mut guard = Some(state());
+    if guard.as_ref().and_then(|g| g.as_ref()).is_none() {
         breach(format_args!("a resource map's hand-out before the arena was opened; it is refused"));
         return false;
-    };
+    }
     let mut done = 0;
-    for i in 0..count {
-        let s = size(i);
-        let gpu = i >= virtuals;
-        let at = if s < BIG {
-            st.slots(&t, slots_for(s), gpu)
-        } else {
-            st.block(round64k(s), if gpu { Kind::Gpu } else { Kind::Cpu })
-        };
-        let Some(at) = at else { break };
-        // SAFETY: as above.
-        unsafe { chunk(map, i).add(1).write_unaligned(at as u64) };
-        done += 1;
+    {
+        let st = guard
+            .as_mut()
+            .and_then(|g| g.as_mut())
+            .expect("checked above");
+        for i in 0..count {
+            let s = size(i);
+            let gpu = i >= virtuals;
+            let at = if s < BIG {
+                st.slots(&t, slots_for(s), gpu)
+            } else {
+                st.block(round64k(s), if gpu { Kind::Gpu } else { Kind::Cpu })
+            };
+            let Some(at) = at else { break };
+            // SAFETY: as above.
+            unsafe { chunk(map, i).add(1).write_unaligned(at as u64) };
+            done += 1;
+        }
     }
     if done < count {
         // What was handed out goes back, the last first; the title's count
@@ -870,10 +915,12 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
             // SAFETY: as above.
             let at = unsafe { chunk(map, i).add(1).read_unaligned() } as usize;
             if s < BIG {
-                st.unslot(&t, at, slots_for(s), "a refused map's hand-out back");
+                if let Some(st) = guard.as_mut().and_then(|g| g.as_mut()) {
+                    st.unslot(&t, at, slots_for(s), "a refused map's hand-out back");
+                }
             } else {
                 let kind = if i >= virtuals { Kind::Gpu } else { Kind::Cpu };
-                let _ = st.unblock(at, round64k(s), kind, "a refused map's hand-out back");
+                let _ = unblock(&mut guard, at, round64k(s), kind, "a refused map's hand-out back");
             }
         }
         add(REFUSED_MAPS, 1);
@@ -916,17 +963,19 @@ pub unsafe fn free_map(map: *mut u8) {
         unsafe { (usize::from(map.read()), usize::from(map.add(1).read()), map.add(2).cast::<u16>().read_unaligned()) };
     // SAFETY: the map's chunks.
     let field = |i: usize, f: usize| unsafe { chunk(map, i).add(f).read_unaligned() };
-    let mut g = state();
-    let Some(st) = g.as_mut() else {
+    let mut guard = Some(state());
+    if guard.as_ref().and_then(|g| g.as_ref()).is_none() {
         breach(format_args!("a resource map's release before the arena was opened; nothing is given back"));
         return;
-    };
+    }
     // The first physical chunk, as the header says.
     let first_physical = virtuals;
     if kept != 0 && virtuals != 0 {
         let i = virtuals - 1;
         let (at, size) = (field(i, 1) as usize, field(i, 2));
-        trim(st, &t, at, size, kept);
+        if let Some(st) = guard.as_mut().and_then(|g| g.as_mut()) {
+            trim(st, &t, at, size, kept);
+        }
         virtuals -= 1;
     } else if kept != 0 {
         breach(format_args!("a map with a page count and no virtual chunk; the count is not read"));
@@ -941,12 +990,14 @@ pub unsafe fn free_map(map: *mut u8) {
         let (at, size) = (field(i, 1) as usize, field(i, 2));
         let gpu = i >= first_physical;
         if size < BIG {
-            st.unslot(&t, at, slots_for(size), "a map's small chunk");
+            if let Some(st) = guard.as_mut().and_then(|g| g.as_mut()) {
+                st.unslot(&t, at, slots_for(size), "a map's small chunk");
+            }
             add(if gpu { FREED_SLOTS_GPU } else { FREED_SLOTS_CPU }, 1);
             continue;
         }
         let bytes = round64k(size);
-        if st.unblock(at, bytes, if gpu { Kind::Gpu } else { Kind::Cpu }, "a map's chunk").is_none() {
+        if unblock(&mut guard, at, bytes, if gpu { Kind::Gpu } else { Kind::Cpu }, "a map's chunk").is_none() {
             continue;
         }
         t.set_used(t.used().wrapping_sub(bytes));
@@ -1483,5 +1534,38 @@ mod tests {
             r.note(t0 + REFUSALS_EVERY, Refused::default()),
             Some((refused(1, u64::MAX, 0, 0), Some(REFUSALS_EVERY)))
         );
+    }
+
+    #[test]
+    fn unblock_releases_state_lock_before_callbacks_and_defers_buddy_reuse() {
+        let mut st = State::new(0x1000_0000, 1);
+        let page = st.buddy.take(0).expect("single page");
+        assert_eq!(page, 0);
+        st.blocks.insert(page, Block { order: 0, kind: Kind::Gpu, committed: 0 });
+        st.counted = PAGE as u64;
+        *state() = Some(st);
+
+        let mut guard = Some(state());
+        let mut callback_ran = false;
+        let freed = unblock_with(&mut guard, 0x1000_0000, PAGE as u64, Kind::Gpu, "test unblock", |at, len| {
+            callback_ran = true;
+            assert_eq!(at, 0x1000_0000);
+            assert_eq!(len, PAGE);
+            // `STATE` must be unlocked during callbacks, and `page` must not yet be
+            // back in `buddy` (preventing premature address reuse).
+            let mut inner = STATE.try_lock().expect("STATE must be unlocked during unblock callbacks");
+            let st_inner = inner.as_mut().expect("state present");
+            assert!(st_inner.blocks.get(&0).is_none());
+            assert_eq!(st_inner.buddy.take(0), None, "page must stay out of buddy until callbacks finish");
+        });
+        assert!(callback_ran);
+        assert!(freed.is_some());
+
+        // Now that `unblock_with` finished, `page` is returned to `buddy` and reusable.
+        let mut inner = guard.take().unwrap();
+        let st_after = inner.as_mut().unwrap();
+        assert_eq!(st_after.counted, 0);
+        assert_eq!(st_after.buddy.take(0), Some(0));
+        *inner = None;
     }
 }

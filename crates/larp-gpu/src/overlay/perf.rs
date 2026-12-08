@@ -214,6 +214,8 @@ fn frame_lows_match_the_sorted_tail_across_cutoffs_and_ties() {
 
 mod sampler {
     use std::collections::VecDeque;
+    use std::sync::atomic::AtomicU16;
+    use std::sync::mpsc::{Receiver, Sender};
     use std::sync::{Mutex, MutexGuard};
     use std::time::{Duration, Instant};
 
@@ -226,6 +228,7 @@ mod sampler {
     /// translated label needs more. The graph has a bar for each three
     /// pixels of the width before scaling ([`graph`] frames).
     const COLUMNS: u16 = 30;
+    static GRAPH_COLUMNS: AtomicU16 = AtomicU16::new(COLUMNS);
     /// The frames the graph has bars for at a panel `columns` wide.
     fn graph(columns: u16) -> usize {
         usize::from(columns) * 4
@@ -239,6 +242,13 @@ mod sampler {
     /// The samples of the presents' count the presented rate is over (the
     /// last second's, at [`REFRESH`]).
     const PRESENT_SAMPLES: usize = 5;
+
+    struct Snapshot {
+        session: u32,
+        times: Vec<f32>,
+        minute: Vec<f32>,
+        presents: Vec<(Instant, u64)>,
+    }
 
     /// What the panel is made from, kept while it shows.
     pub(super) struct Sampler {
@@ -254,16 +264,52 @@ mod sampler {
         refreshed: Option<Instant>,
         /// The presents' count at the last refreshes, oldest first.
         presents: VecDeque<(Instant, u64)>,
-        /// The widest the panel was made while it shows: it does not
-        /// narrow again as a row comes and goes or a figure loses a digit,
-        /// which would move every value at the refresh.
-        columns: u16,
+        /// Background Medium panel builder/rasterizer (`None` if thread spawn failed).
+        to_paint: Option<Sender<Snapshot>>,
     }
 
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
 
     pub(super) fn lock() -> MutexGuard<'static, Option<Sampler>> {
         SAMPLER.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn painter() -> Option<Sender<Snapshot>> {
+        let (to, from) = std::sync::mpsc::channel::<Snapshot>();
+        std::thread::Builder::new()
+            .name("larp-perf-medium".into())
+            .spawn(move || paint_loop(from))
+            .ok()
+            .map(|_| to)
+    }
+
+    fn paint_loop(from: Receiver<Snapshot>) {
+        let mut last_session = u32::MAX;
+        let mut columns = COLUMNS;
+        while let Ok(mut snap) = from.recv() {
+            while let Ok(newer) = from.try_recv() {
+                snap = newer;
+            }
+            if snap.session != last_session {
+                last_session = snap.session;
+                columns = COLUMNS;
+            }
+            let t = TOGGLES.load(Ordering::Acquire);
+            if Size::of(t) != Size::Medium || session(t) != snap.session {
+                continue;
+            }
+            let panel = snap.panel().fit(columns);
+            columns = panel.columns;
+            GRAPH_COLUMNS.store(columns, Ordering::Relaxed);
+            let prepared = super::super::prepare_corner(panel);
+            // Re-check under the sampler lock, matching `painted::paint_loop` so a panel
+            // finished right as F9 switched away from Medium cannot overwrite Small or Off.
+            let held = lock();
+            let t = TOGGLES.load(Ordering::Acquire);
+            if held.as_ref().is_some_and(|s| s.session == snap.session) && Size::of(t) == Size::Medium {
+                super::super::show_prepared_in_corner(prepared);
+            }
+        }
     }
 
     /// One of the title's frames reached the host's present (on either
@@ -286,6 +332,7 @@ mod sampler {
         }
         let now = Instant::now();
         if held.as_ref().is_none_or(|s| s.session != session(t)) {
+            GRAPH_COLUMNS.store(COLUMNS, Ordering::Relaxed);
             *held = Some(Sampler {
                 session: session(t),
                 last: now,
@@ -294,14 +341,15 @@ mod sampler {
                 minute_ms: 0.0,
                 refreshed: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
-                columns: COLUMNS,
+                to_paint: painter(),
             });
         }
         let s = held.as_mut().expect("made above");
         if s.refreshed.is_some() {
             let ms = now.duration_since(s.last).as_secs_f32() * 1000.0;
             s.times.push_back(ms);
-            while s.times.len() > graph(s.columns) {
+            let cap = graph(GRAPH_COLUMNS.load(Ordering::Relaxed).max(COLUMNS));
+            while s.times.len() > cap {
                 s.times.pop_front();
             }
             s.minute.push_back(ms);
@@ -319,9 +367,28 @@ mod sampler {
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
-        let panel = s.panel().fit(s.columns);
-        s.columns = panel.columns;
-        super::super::show_in_corner(panel);
+        let snapshot = Snapshot {
+            session: s.session,
+            times: s.times.iter().copied().collect(),
+            minute: s.minute.iter().copied().collect(),
+            presents: s.presents.iter().copied().collect(),
+        };
+        if let Some(tx) = &s.to_paint
+            && tx.send(snapshot).is_ok()
+        {
+            return;
+        }
+        let panel = Snapshot {
+            session: s.session,
+            times: s.times.iter().copied().collect(),
+            minute: s.minute.iter().copied().collect(),
+            presents: s.presents.iter().copied().collect(),
+        }
+        .panel()
+        .fit(GRAPH_COLUMNS.load(Ordering::Relaxed).max(COLUMNS));
+        GRAPH_COLUMNS.store(panel.columns, Ordering::Relaxed);
+        let prepared = super::super::prepare_corner(panel);
+        super::super::show_prepared_in_corner(prepared);
     }
 
     fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
@@ -441,7 +508,7 @@ mod sampler {
         }
     }
 
-    impl Sampler {
+    impl Snapshot {
         fn panel(&self) -> Panel {
             // The title's frames: the last second's rate, large, and its
             // frame time; after the rate, in brackets, what the swap chain
@@ -458,7 +525,7 @@ mod sampler {
                 // (Streamline presents the generated frames itself: the title's rate times them.)
                 (each > 1 && n > 0).then(|| f64::from(n) * 1000.0 / f64::from(sum) * f64::from(each))
             } else {
-                match (self.presents.front(), self.presents.back()) {
+                match (self.presents.first(), self.presents.last()) {
                     (Some(&(t0, c0)), Some(&(t1, c1))) if each > 0 && t1 > t0 => {
                         Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
                     }

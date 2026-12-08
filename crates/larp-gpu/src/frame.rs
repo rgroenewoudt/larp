@@ -114,6 +114,127 @@ fn next_tick(kind: u32) -> (u64, Duration, Duration) {
         interval,
     )
 }
+
+/// Spin window at the tail of a paced wait for sub-millisecond wakeup precision.
+#[cfg_attr(not(windows), allow(dead_code))]
+const SPIN_FINISH: Duration = Duration::from_micros(450);
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn split_wait(now: Instant, wait: Duration) -> Option<(Option<Duration>, Instant)> {
+    let target = now.checked_add(wait)?;
+    let timer = wait.checked_sub(SPIN_FINISH).filter(|d| !d.is_zero());
+    Some((timer, target))
+}
+
+#[cfg(windows)]
+mod timer {
+    use std::cell::RefCell;
+    use std::time::{Duration, Instant};
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, SetWaitableTimer,
+        TIMER_ALL_ACCESS, WaitForSingleObject,
+    };
+
+    struct WaitableTimer(HANDLE);
+
+    impl Drop for WaitableTimer {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is an exclusively owned valid timer handle.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+
+    impl WaitableTimer {
+        fn create() -> Option<Self> {
+            // SAFETY: anonymous high-resolution waitable timer; null return is handled by caller.
+            let handle = unsafe {
+                CreateWaitableTimerExW(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS,
+                )
+            };
+            if handle.is_null() { None } else { Some(Self(handle)) }
+        }
+
+        #[cfg(test)]
+        fn raw(&self) -> usize {
+            self.0 as usize
+        }
+
+        fn wait_for(&self, duration: Duration) -> bool {
+            let ticks_100ns = (duration.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64;
+            let due = -ticks_100ns;
+            // SAFETY: valid timer handle and non-null `due` pointer.
+            let armed = unsafe { SetWaitableTimer(self.0, &due, 0, None, std::ptr::null(), 0) } != 0;
+            if !armed {
+                return false;
+            }
+            // SAFETY: valid timer handle armed above.
+            unsafe { WaitForSingleObject(self.0, INFINITE) == WAIT_OBJECT_0 }
+        }
+    }
+
+    thread_local! {
+        static TIMER: RefCell<Option<Option<WaitableTimer>>> = const { RefCell::new(None) };
+    }
+
+    #[cfg(test)]
+    pub(super) fn current_handle() -> Option<usize> {
+        TIMER.with(|cell| cell.borrow().as_ref().and_then(|opt| opt.as_ref().map(WaitableTimer::raw)))
+    }
+
+    pub(super) fn pace_sleep(wait: Duration) {
+        if wait.is_zero() {
+            return;
+        }
+        let now = Instant::now();
+        let Some((timer_wait, target)) = super::split_wait(now, wait) else {
+            std::thread::sleep(wait);
+            return;
+        };
+        let ok = TIMER
+            .try_with(|cell| {
+                let mut slot = cell.borrow_mut();
+                let timer = slot.get_or_insert_with(WaitableTimer::create);
+                let Some(timer) = timer.as_ref() else {
+                    return false;
+                };
+                if let Some(d) = timer_wait
+                    && !timer.wait_for(d)
+                {
+                    return false;
+                }
+                while Instant::now() < target {
+                    std::hint::spin_loop();
+                }
+                true
+            })
+            .unwrap_or(false);
+        if !ok {
+            let remaining = target.saturating_duration_since(Instant::now());
+            if !remaining.is_zero() {
+                std::thread::sleep(remaining);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+use timer::pace_sleep;
+
+#[cfg(not(windows))]
+fn pace_sleep(wait: Duration) {
+    if !wait.is_zero() {
+        std::thread::sleep(wait);
+    }
+}
+
 /// Device method: blocks until the next tick (or the time-out); an origin
 /// wait then hands out the new frame's token. Other events keep the token
 /// the title passes. Ticks are absolute (start plus whole intervals), so
@@ -148,10 +269,10 @@ pub(crate) extern "system" fn wait(
     }
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
     let hr = if wait > limit {
-        std::thread::sleep(limit);
+        pace_sleep(limit);
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
+        pace_sleep(wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
@@ -202,4 +323,45 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_wait_reserves_sub_half_ms_spin_finish() {
+        assert!(SPIN_FINISH < Duration::from_micros(500));
+        let now = Instant::now();
+
+        let (timer, target) = split_wait(now, Duration::from_micros(16_667)).unwrap();
+        assert_eq!(timer, Some(Duration::from_micros(16_667) - SPIN_FINISH));
+        assert_eq!(target.duration_since(now), Duration::from_micros(16_667));
+
+        let (short_timer, short_target) = split_wait(now, Duration::from_micros(300)).unwrap();
+        assert_eq!(short_timer, None);
+        assert_eq!(short_target.duration_since(now), Duration::from_micros(300));
+    }
+
+    #[test]
+    fn pace_sleep_handles_zero_and_reuses_tls_timer() {
+        pace_sleep(Duration::ZERO);
+
+        let before = Instant::now();
+        pace_sleep(Duration::from_millis(2));
+        assert!(before.elapsed() >= Duration::from_millis(2));
+
+        #[cfg(windows)]
+        let first = timer::current_handle();
+
+        let second_start = Instant::now();
+        pace_sleep(Duration::from_millis(2));
+        assert!(second_start.elapsed() >= Duration::from_millis(2));
+
+        #[cfg(windows)]
+        {
+            let second = timer::current_handle();
+            assert_eq!(first, second);
+        }
+    }
 }

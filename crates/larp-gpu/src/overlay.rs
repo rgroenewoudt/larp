@@ -19,7 +19,7 @@ pub mod perf;
 mod painted;
 pub mod panels;
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// The colour of a span of text.
@@ -166,11 +166,21 @@ struct Slot {
 /// solid each pixel is over the frame), or none if it does not fit.
 pub type Painter = std::sync::Arc<dyn Fn(u32, u32) -> Option<(u32, u32, Vec<[u8; 4]>)> + Send + Sync>;
 
-/// What a place shows: a panel of text, or a picture painted by its owner.
+/// Pre-rasterized corner panel produced off the present thread.
+pub(crate) struct Prepared {
+    panel: Panel,
+    output: (u32, u32),
+    squeeze_by: (u32, u32),
+    drawn: Option<(Picture, u32)>,
+}
+
+/// What a place shows: a panel of text, a picture painted by its owner, or
+/// a panel already rasterized off the present thread.
 #[derive(Clone)]
 enum Content {
     Panel(Panel),
     Painted(Painter),
+    Prepared(Arc<Prepared>),
 }
 
 static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
@@ -224,8 +234,14 @@ pub(crate) fn show_painted_in_corner(painter: Painter) {
 
 /// Shows `panel` in the top left corner from the next present on, in place
 /// of the one shown there.
+#[allow(dead_code)]
 pub(crate) fn show_in_corner(panel: Panel) {
     put(Place::Corner, panel);
+}
+
+/// Shows a pre-rasterized corner panel from the next present on.
+pub(crate) fn show_prepared_in_corner(prepared: Arc<Prepared>) {
+    put_content(Place::Corner, Content::Prepared(prepared));
 }
 
 /// Shows no panel in the corner from the next present on.
@@ -603,17 +619,49 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
     }
 }
 
-/// The panel to draw at `place`: its number, its picture and the look it
-/// was drawn with (`look_of` gives it, or none if the panel does not fit),
-/// unless it is the one numbered `drawn`. Drawn outside the place's lock,
-/// which [`show`] takes.
-fn picture(
+/// Output size last seen by the corner overlay (`width << 32 | height`, 0: not yet).
+static CORNER_OUTPUT: AtomicU64 = AtomicU64::new(0);
+
+fn corner_output() -> (u32, u32) {
+    match CORNER_OUTPUT.load(Ordering::Relaxed) {
+        0 => (1920, 1080),
+        v => ((v >> 32) as u32, v as u32),
+    }
+}
+
+fn note_corner_output(width: u32, height: u32) {
+    let packed = (u64::from(width) << 32) | u64::from(height);
+    if CORNER_OUTPUT.load(Ordering::Relaxed) != packed {
+        CORNER_OUTPUT.store(packed, Ordering::Relaxed);
+    }
+}
+
+fn draw_corner_panel(panel: &Panel, width: u32, height: u32, (fx, fy): (f32, f32)) -> Option<(Picture, u32)> {
+    let look = Look::corner(copy::corner_scale(height));
+    let (w, h) = size(panel, &look);
+    (look.px(w + 2 * copy::CORNER_INSET) <= width && look.px(h + 2 * copy::CORNER_INSET) <= height).then_some(())?;
+    Some((squeeze(raster(panel, look), fx, fy), look.px(copy::CORNER_INSET)))
+}
+
+/// Rasterizes and squeezes a corner panel for the latest known output off the present thread.
+pub(crate) fn prepare_corner(panel: Panel) -> Arc<Prepared> {
+    let output = corner_output();
+    let sq = squeeze_of(output.0, output.1);
+    let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
+    let drawn = draw_corner_panel(&panel, output.0, output.1, (fx, fy));
+    Arc::new(Prepared { panel, output, squeeze_by: sq, drawn })
+}
+
+/// Passes the panel picture to `use_pic` unless it is still the one numbered `drawn`.
+/// Drawn (or borrowed when pre-rasterized) outside the place's lock, which [`show`] takes.
+fn with_picture<R>(
     place: Place,
     drawn: u64,
     output: (u32, u32),
-    squeeze_by: (f32, f32),
+    sq: (u32, u32),
     draw: impl FnOnce(&Panel) -> Option<(Picture, u32)>,
-) -> Option<(u64, Picture, u32)> {
+    use_pic: impl FnOnce(u64, &Picture, u32) -> Option<R>,
+) -> Option<R> {
     let (number, panel) = {
         let panel = SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
         let (number, panel) = panel.as_ref()?;
@@ -622,10 +670,11 @@ fn picture(
         }
         (*number, panel.clone())
     };
+    let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
     match panel {
         Content::Panel(panel) => {
             let (picture, inset) = draw(&panel)?;
-            Some((number, picture, inset))
+            use_pic(number, &picture, inset)
         }
         Content::Painted(paint) => {
             let (width, height, pixels) = paint(output.0, output.1)?;
@@ -634,7 +683,17 @@ fn picture(
             }
             let rgb = pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
             let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
-            Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0))
+            let squeezed = squeeze(picture, fx, fy);
+            use_pic(number, &squeezed, 0)
+        }
+        Content::Prepared(prepared) => {
+            if prepared.output == output && prepared.squeeze_by == sq {
+                let (picture, inset) = prepared.drawn.as_ref()?;
+                use_pic(number, picture, *inset)
+            } else {
+                let (picture, inset) = draw(&prepared.panel)?;
+                use_pic(number, &picture, inset)
+            }
         }
     }
 }
@@ -716,7 +775,7 @@ fn squeeze_of(width: u32, height: u32) -> (u32, u32) {
     }
 }
 
-pub(crate) use copy::record;
+pub(crate) use copy::{record, submitted};
 
 /// A painted picture blended over the back buffer by each pixel's alpha:
 /// one triangle whose pixel shader reads the picture from an upload
@@ -907,30 +966,148 @@ float4 shade(float4 at : SV_Position) : SV_Target {
 
 /// The copy of the drawn panel into the back buffer (D3D12).
 mod copy {
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, raster, scale, size, squeeze, squeeze_of};
+    use super::{
+        Look, PLACES, Panel, Place, SLOTS, Texel, draw_corner_panel, encode, note_corner_output, raster, scale,
+        squeeze_of, with_picture,
+    };
 
-    /// A place's drawn panel: an upload buffer laid out as a texture of the
-    /// back buffer's format, for one output, and the number of the panel in
-    /// it. A changed panel is drawn into a new buffer; the one before lives
-    /// on with the lists that copy from it.
-    struct Drawn {
-        output: (u32, u32, i32, (u32, u32)),
-        buffer: Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
-        number: u64,
-        /// How far the picture stands in from the output's edges (the
-        /// corner's panel).
+    const RING_SLOTS: usize = 3;
+
+    #[derive(Clone)]
+    struct UploadBuffer {
+        resource: ID3D12Resource,
+        data: *mut u8,
+    }
+    // SAFETY: D3D12 resources are free-threaded and persistently mapped upload pointers
+    // are written only under `DRAWN[place]` when the slot is no longer in flight.
+    unsafe impl Send for UploadBuffer {}
+    // SAFETY: as above.
+    unsafe impl Sync for UploadBuffer {}
+
+    struct RingSlot<B> {
+        buffer: B,
+        capacity: u64,
+        in_flight: Arc<AtomicUsize>,
+        fence: Arc<AtomicU64>,
+    }
+
+    impl<B> RingSlot<B> {
+        fn is_completed(&self, finished: u64) -> bool {
+            self.in_flight.load(Ordering::Acquire) == 0 && finished >= self.fence.load(Ordering::Acquire)
+        }
+    }
+
+    struct Ring<B> {
+        slots: Vec<RingSlot<B>>,
+    }
+
+    impl<B> Default for Ring<B> {
+        fn default() -> Self {
+            Self { slots: Vec::new() }
+        }
+    }
+
+    enum Acquired<'a, B> {
+        Slot { index: usize, slot: &'a mut RingSlot<B> },
+        Overflow(B),
+    }
+
+    impl<B> Ring<B> {
+        fn acquire(
+            &mut self,
+            needed: u64,
+            finished: u64,
+            make: impl FnOnce(u64) -> Option<B>,
+        ) -> Option<Acquired<'_, B>> {
+            let needed = needed.max(1);
+            if let Some(index) = self
+                .slots
+                .iter()
+                .position(|s| s.is_completed(finished) && s.capacity >= needed)
+            {
+                return Some(Acquired::Slot { index, slot: &mut self.slots[index] });
+            }
+            if self.slots.len() < RING_SLOTS {
+                let buffer = make(needed)?;
+                self.slots.push(RingSlot {
+                    buffer,
+                    capacity: needed,
+                    in_flight: Arc::new(AtomicUsize::new(0)),
+                    fence: Arc::new(AtomicU64::new(0)),
+                });
+                let index = self.slots.len() - 1;
+                return Some(Acquired::Slot { index, slot: &mut self.slots[index] });
+            }
+            if let Some(index) = self.slots.iter().position(|s| s.is_completed(finished)) {
+                let buffer = make(needed)?;
+                let slot = &mut self.slots[index];
+                slot.buffer = buffer;
+                slot.capacity = needed;
+                slot.fence.store(0, Ordering::Release);
+                return Some(Acquired::Slot { index, slot });
+            }
+            Some(Acquired::Overflow(make(needed)?))
+        }
+    }
+
+    /// Reference to an overlay upload buffer kept alive until the GPU submission reading it finishes.
+    pub(crate) struct Recorded {
+        _buffer: ID3D12Resource,
+        guard: Option<(Arc<AtomicUsize>, Arc<AtomicU64>)>,
+    }
+
+    impl Recorded {
+        fn mark_fence(&self, fence: u64) {
+            if fence > 0
+                && let Some((_, slot_fence)) = &self.guard
+            {
+                slot_fence.fetch_max(fence, Ordering::Release);
+            }
+        }
+    }
+
+    impl Drop for Recorded {
+        fn drop(&mut self) {
+            if let Some((in_flight, _)) = &self.guard {
+                in_flight.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+
+    /// Stamps the host submission fence number onto overlay ring slots recorded for `Host::present`.
+    pub(crate) fn submitted(recorded: &[Recorded], fence: u64) {
+        if fence > 0 {
+            for item in recorded {
+                item.mark_fence(fence);
+            }
+        }
+    }
+
+    struct Active {
+        slot: Option<usize>,
+        buffer: ID3D12Resource,
+        footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         inset: u32,
-        /// The buffer holds RGBA blended over the frame, not a texture copied.
         blend: bool,
     }
 
+    /// A place's drawn panel: a small fenced ring of persistently-mapped upload buffers
+    /// and the currently active footprint/number for unchanged frames.
+    struct Drawn {
+        output: (u32, u32, i32, (u32, u32)),
+        ring: Ring<UploadBuffer>,
+        active: Option<Active>,
+        number: u64,
+    }
+
     /// Between the corner's panel and the output's edges, before scaling.
-    const CORNER_INSET: u32 = 16;
+    pub(super) const CORNER_INSET: u32 = 16;
 
     /// The scale the corner's panel is drawn at: the monitor's scale for
     /// text (its DPI over 96) times how much the picture is stretched into
@@ -938,7 +1115,7 @@ mod copy {
     /// system's setting asks of text. At 96 DPI it is 3/4: the font's lines
     /// are 18 pixels, a little above the system's own text. In eighths, so
     /// that the panel's edges fall the same from one drawing to the next.
-    fn corner_scale(back_height: u32) -> f32 {
+    pub(super) fn corner_scale(back_height: u32) -> f32 {
         const AT_96_DPI: f32 = 0.75;
         let (dpi, client_height) = crate::host::shown_dpi().unwrap_or((96, back_height));
         let stretch = if client_height > 0 { back_height as f32 / client_height as f32 } else { 1.0 };
@@ -959,8 +1136,8 @@ mod copy {
 
     /// Records into `list` the copies of the panels shown into `back` (in
     /// the copy-destination state, `width` x `height` of `format`), drawing
-    /// a panel first if it changed. Returns the buffers copied from, which
-    /// the caller keeps until the list has run; `None` if nothing was
+    /// a panel first if it changed. Returns guards keeping each referenced
+    /// buffer alive/protected until the list has run; `None` if nothing was
     /// recorded.
     pub(crate) fn record(
         host: &crate::host::Host,
@@ -969,9 +1146,9 @@ mod copy {
         format: DXGI_FORMAT,
         width: u32,
         height: u32,
-    ) -> Option<Vec<ID3D12Resource>> {
+    ) -> Option<Vec<Recorded>> {
         let texel = texel(format)?;
-        let buffers: Vec<ID3D12Resource> = PLACES
+        let buffers: Vec<Recorded> = PLACES
             .iter()
             .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
             .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
@@ -990,36 +1167,49 @@ mod copy {
         width: u32,
         height: u32,
         place: Place,
-    ) -> Option<ID3D12Resource> {
+    ) -> Option<Recorded> {
+        if place == Place::Corner {
+            note_corner_output(width, height);
+        }
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let sq = squeeze_of(width, height);
         let output = (width, height, format.0, sq);
-        if drawn.as_ref().is_some_and(|d| d.output != output) {
-            *drawn = None;
+        let d = drawn.get_or_insert_with(|| Drawn {
+            output,
+            ring: Ring::default(),
+            active: None,
+            number: 0,
+        });
+        if d.output != output {
+            d.output = output;
+            d.number = 0;
+            d.active = None;
         }
-        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false });
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
-        let draw = |panel: &Panel| {
-            let (picture, inset) = match place {
-                Place::Middle => {
-                    let s = scale(panel, width, height);
-                    (s > 0).then_some(())?;
-                    (raster(panel, Look::menu(s)), 0)
-                }
-                Place::Corner | Place::Top => {
-                    let look = Look::corner(corner_scale(height));
-                    let (w, h) = size(panel, &look);
-                    (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
-                    (raster(panel, look), look.px(CORNER_INSET))
-                }
-            };
-            Some((squeeze(picture, fx, fy), inset))
+        let draw = |panel: &Panel| match place {
+            Place::Middle => {
+                let s = scale(panel, width, height);
+                (s > 0).then_some(())?;
+                Some((raster(panel, Look::menu(s)), 0))
+            }
+            Place::Corner | Place::Top => draw_corner_panel(panel, width, height, (fx, fy)),
         };
-        if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), draw) {
+        let finished = crate::host::finished();
+        let make_buf = |size: u64| {
+            let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, size)?;
+            Some(UploadBuffer { resource, data })
+        };
+        let updated = with_picture(place, d.number, (width, height), sq, draw, |number, picture, inset| {
             if let Some(rgba) = picture.rgba.as_ref().filter(|_| super::blend::ready(host, format)) {
                 let pitch = u64::from(picture.width) * 4;
-                let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
-                // SAFETY: the new buffer, mapped, holds the picture's rows; nothing reads it yet.
+                let payload = pitch * u64::from(picture.height);
+                let acquired = d.ring.acquire(payload, finished, make_buf)?;
+                let (slot, resource, data) = match acquired {
+                    Acquired::Slot { index, slot } => (Some(index), slot.buffer.resource.clone(), slot.buffer.data),
+                    Acquired::Overflow(buf) => (None, buf.resource, buf.data),
+                };
+                // SAFETY: the acquired upload slot/buffer is completed/fresh, persistently mapped,
+                // and holds at least `payload` bytes.
                 unsafe { std::ptr::copy_nonoverlapping(rgba.as_ptr().cast::<u8>(), data, rgba.len() * 4) };
                 let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                     Offset: 0,
@@ -1031,16 +1221,18 @@ mod copy {
                         RowPitch: pitch as u32,
                     },
                 };
-                d.buffer = Some((resource, footprint));
+                d.active = Some(Active { slot, buffer: resource, footprint, inset: 0, blend: true });
                 d.number = number;
-                d.inset = 0;
-                d.blend = true;
-                return blended(host, list, back, format, width, height, d, place);
+                return Some(());
             }
-            d.blend = false;
             let pitch = (picture.width as u64 * texel.bytes() as u64)
                 .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
-            let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
+            let payload = pitch * u64::from(picture.height);
+            let acquired = d.ring.acquire(payload, finished, make_buf)?;
+            let (slot, resource, data) = match acquired {
+                Acquired::Slot { index, slot } => (Some(index), slot.buffer.resource.clone(), slot.buffer.data),
+                Acquired::Overflow(buf) => (None, buf.resource, buf.data),
+            };
             let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                 Offset: 0,
                 Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
@@ -1051,19 +1243,29 @@ mod copy {
                     RowPitch: pitch as u32,
                 },
             };
-            // SAFETY: the new buffer, mapped, is `pitch` bytes a row for the
-            // picture's rows, and nothing reads it yet.
-            unsafe { encode(&picture, texel, data, pitch as usize) };
-            d.buffer = Some((resource, footprint));
+            // SAFETY: the acquired upload slot/buffer is completed/fresh, persistently mapped
+            // for `pitch * picture.height` bytes, and nothing reads it yet.
+            unsafe { encode(picture, texel, data, pitch as usize) };
+            d.active = Some(Active { slot, buffer: resource, footprint, inset, blend: false });
             d.number = number;
-            d.inset = inset;
+            Some(())
+        });
+        let _ = updated;
+        let active = d.active.as_ref()?;
+        let guard_for = |slot: Option<usize>, buffer: &ID3D12Resource| {
+            let guard = slot.map(|idx| {
+                let s = &d.ring.slots[idx];
+                s.in_flight.fetch_add(1, Ordering::AcqRel);
+                (s.in_flight.clone(), s.fence.clone())
+            });
+            Recorded { _buffer: buffer.clone(), guard }
+        };
+        if active.blend {
+            return blended(host, list, back, format, width, height, active, place)
+                .then(|| guard_for(active.slot, &active.buffer));
         }
-        if d.blend {
-            return blended(host, list, back, format, width, height, d, place);
-        }
-        let (buffer, footprint) = d.buffer.as_ref()?;
-        let f = footprint.Footprint;
-        let inset = d.inset;
+        let f = active.footprint.Footprint;
+        let inset = active.inset;
         if f.Width + inset > width || f.Height + inset > height {
             return None;
         }
@@ -1074,9 +1276,9 @@ mod copy {
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
-            pResource: unsafe { std::mem::transmute_copy(buffer) },
+            pResource: unsafe { std::mem::transmute_copy(&active.buffer) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *footprint },
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: active.footprint },
         };
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: as above.
@@ -1088,10 +1290,10 @@ mod copy {
         // holds the footprint at (x, y); the caller keeps the buffer until
         // the list has run.
         unsafe { list.CopyTextureRegion(&to, x, y, 0, &from, None) };
-        Some(buffer.clone())
+        Some(guard_for(active.slot, &active.buffer))
     }
 
-    /// The painted picture in `d`, blended over the middle of the output.
+    /// The painted picture in `active`, blended over the output.
     fn blended(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
@@ -1099,22 +1301,109 @@ mod copy {
         format: DXGI_FORMAT,
         width: u32,
         height: u32,
-        d: &Drawn,
+        active: &Active,
         place: Place,
-    ) -> Option<ID3D12Resource> {
-        let (buffer, footprint) = d.buffer.as_ref()?;
-        let f = footprint.Footprint;
+    ) -> bool {
+        let f = active.footprint.Footprint;
         if f.Width > width || f.Height > height {
-            return None;
+            return false;
         }
         let at = match place {
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
-        super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
-            .then(|| buffer.clone())
+        super::blend::draw(host, list, back, format, (width, height), &active.buffer, f.RowPitch, at, (f.Width, f.Height))
     }
 
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn ring_reuses_completed_slots_grows_on_increase_and_overflows_when_all_in_flight() {
+            let mut ring: Ring<u32> = Ring::default();
+            let allocs = std::cell::Cell::new(0u32);
+            let next_buf = || {
+                let next = allocs.get() + 1;
+                allocs.set(next);
+                next
+            };
+
+            // 1. First acquire allocates slot 0.
+            let (s0, g0) = match ring.acquire(1024, 0, |_| Some(next_buf())).unwrap() {
+                Acquired::Slot { index, slot } => {
+                    assert_eq!(index, 0);
+                    slot.in_flight.fetch_add(1, Ordering::AcqRel);
+                    slot.fence.store(5, Ordering::Release);
+                    (slot.buffer, (slot.in_flight.clone(), slot.fence.clone()))
+                }
+                Acquired::Overflow(_) => panic!("expected ring slot"),
+            };
+            assert_eq!(allocs.get(), 1);
+
+            // 2. While slot 0 is in flight, second acquire takes slot 1.
+            let (_s1, g1) = match ring.acquire(1024, 4, |_| Some(next_buf())).unwrap() {
+                Acquired::Slot { index, slot } => {
+                    assert_eq!(index, 1);
+                    slot.in_flight.fetch_add(1, Ordering::AcqRel);
+                    slot.fence.store(6, Ordering::Release);
+                    (slot.buffer, (slot.in_flight.clone(), slot.fence.clone()))
+                }
+                Acquired::Overflow(_) => panic!("expected ring slot"),
+            };
+            assert_eq!(allocs.get(), 2);
+
+            // 3. Complete slot 0 (`in_flight == 0` AND `finished >= 5`): reused with 0 new allocations!
+            g0.0.fetch_sub(1, Ordering::AcqRel);
+            assert!(ring.slots[0].is_completed(5));
+            assert!(!ring.slots[0].is_completed(4));
+            match ring.acquire(512, 5, |_| Some(next_buf())).unwrap() {
+                Acquired::Slot { index, slot } => {
+                    assert_eq!(index, 0);
+                    assert_eq!(slot.buffer, s0);
+                    assert_eq!(slot.capacity, 1024);
+                    slot.in_flight.fetch_add(1, Ordering::AcqRel);
+                    slot.fence.store(7, Ordering::Release);
+                }
+                Acquired::Overflow(_) => panic!("expected reuse of completed slot 0"),
+            }
+            assert_eq!(allocs.get(), 2, "reusing completed slot must not allocate");
+
+            // 4. Fill slot 2 while slots 0 & 1 are in flight.
+            let g2 = match ring.acquire(1024, 5, |_| Some(next_buf())).unwrap() {
+                Acquired::Slot { index, slot } => {
+                    assert_eq!(index, 2);
+                    slot.in_flight.fetch_add(1, Ordering::AcqRel);
+                    slot.fence.store(8, Ordering::Release);
+                    (slot.in_flight.clone(), slot.fence.clone())
+                }
+                Acquired::Overflow(_) => panic!("expected ring slot 2"),
+            };
+            assert_eq!(allocs.get(), 3);
+
+            // 5. All 3 slots in flight -> overflows without touching slots 0..2.
+            match ring.acquire(1024, 5, |_| Some(next_buf())).unwrap() {
+                Acquired::Overflow(buf) => assert_eq!(buf, 4),
+                Acquired::Slot { .. } => panic!("expected overflow when all ring slots remain in flight"),
+            }
+            assert_eq!(allocs.get(), 4);
+
+            // 6. Complete slot 1 (`fence == 6`) and ask for larger payload -> grows slot 1 in place.
+            g1.0.fetch_sub(1, Ordering::AcqRel);
+            match ring.acquire(4096, 6, |_| Some(next_buf())).unwrap() {
+                Acquired::Slot { index, slot } => {
+                    assert_eq!(index, 1);
+                    assert_eq!(slot.capacity, 4096);
+                    assert_eq!(slot.buffer, 5);
+                }
+                Acquired::Overflow(_) => panic!("expected slot 1 to grow"),
+            }
+            assert_eq!(allocs.get(), 5);
+
+            g0.0.fetch_sub(1, Ordering::AcqRel);
+            g2.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1180,5 +1469,27 @@ mod tests {
         };
         let panel = Panel { columns: 29, rows: vec![head] }.fit(0);
         assert_eq!(panel.columns, 29);
+    }
+
+    #[test]
+    fn prepare_corner_matches_corner_rasterization_and_publishes_prepared_slot() {
+        super::note_corner_output(1920, 1080);
+        let panel = Panel {
+            columns: 30,
+            rows: vec![row(&[(0, "FPS"), (24, "60.0")])],
+        };
+        let prepared = super::prepare_corner(panel.clone());
+        assert_eq!(prepared.output, (1920, 1080));
+        assert_eq!(prepared.squeeze_by, super::squeeze_of(1920, 1080));
+        let (pic, inset) = prepared.drawn.as_ref().expect("fits 1080p");
+        let (fx, fy) = (
+            prepared.squeeze_by.0 as f32 / 4096.0,
+            prepared.squeeze_by.1 as f32 / 4096.0,
+        );
+        let (expected_pic, expected_inset) =
+            super::draw_corner_panel(&panel, 1920, 1080, (fx, fy)).expect("fits 1080p");
+        assert_eq!(inset, &expected_inset);
+        assert_eq!((pic.width, pic.height), (expected_pic.width, expected_pic.height));
+        assert_eq!(pic.pixels, expected_pic.pixels);
     }
 }

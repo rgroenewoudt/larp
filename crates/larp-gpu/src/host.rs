@@ -17410,6 +17410,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
             if let Some(panel) = overlay {
+                crate::overlay::submitted(&panel, flown);
                 // Until the list that copies from it has run.
                 retire(panel);
             }
