@@ -223,6 +223,17 @@ mod tests {
     }
 
     #[test]
+    fn the_status_says_what_is_shown_and_why_not() {
+        use DisplayHdr::*;
+        assert_eq!(status_of(false, false, true, Off), None);
+        assert_eq!(status_of(true, true, false, On(1000)), Some("status.hdr_active"));
+        assert_eq!(status_of(true, false, true, On(1000)), Some("status.hdr_refused"));
+        assert_eq!(status_of(true, false, false, Off), Some("status.hdr_windows_off"));
+        assert_eq!(status_of(true, false, false, Unable), Some("status.hdr_unable"));
+        assert_eq!(status_of(true, false, false, On(1000)), Some("status.hdr_waiting"));
+    }
+
+    #[test]
     fn the_primary_display_is_picked_then_one_in_hdr_then_the_first() {
         // (Whether the one wanted, whether in HDR.)
         let pick = |all: &[(bool, bool)]| pick_output(all, |d| d.0, |d| d.1);
@@ -346,7 +357,7 @@ fn display() -> &'static Display {
 }
 
 /// What the display the game starts on can do and does about HDR.
-pub fn display_hdr() -> DisplayHdr {
+fn display_hdr() -> DisplayHdr {
     display().state
 }
 
@@ -610,4 +621,33 @@ pub(crate) fn show_color_space(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
     SWAP_SET.store(want.0, Ordering::Relaxed);
     SWAP_REFUSED.store(-1, Ordering::Relaxed);
     tracing::info!(color_space = want.0, format = format.0, plane_color_space, frame, "swap chain: colour space set");
+}
+
+/// For the settings menu: what this run shows, or why it shows no HDR;
+/// empty while HDR is not asked for.
+pub fn status() -> String {
+    if !hdr_enabled() {
+        return String::new();
+    }
+    match status_of(true, hdr_active(), pq_refused(), display_hdr()) {
+        Some(key @ "status.hdr_active") => {
+            let nits = format!("{:.0}", display_info().map_or(0.0, |[_, max, _]| max));
+            larp_core::i18n::format(key, &[&nits])
+        }
+        Some(key) => larp_core::i18n::text(key).to_owned(),
+        None => String::new(),
+    }
+}
+
+/// The status line's key: HDR shown, or why not, in the order the user can
+/// do something about it.
+fn status_of(enabled: bool, active: bool, refused: bool, display: DisplayHdr) -> Option<&'static str> {
+    Some(match display {
+        _ if !enabled => return None,
+        _ if active => "status.hdr_active",
+        _ if refused => "status.hdr_refused",
+        DisplayHdr::Off => "status.hdr_windows_off",
+        DisplayHdr::Unable => "status.hdr_unable",
+        DisplayHdr::On(_) | DisplayHdr::Unknown => "status.hdr_waiting",
+    })
 }

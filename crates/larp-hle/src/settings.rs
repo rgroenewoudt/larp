@@ -554,12 +554,12 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::WeatherFix => crate::weather::status(),
+        Target::HdrOutput => larp_gpu::hdr::status(),
         Target::Language
         | Target::FirstPerson
         | Target::Vignette
         | Target::FilmGrain
         | Target::LensFlares
-        | Target::HdrOutput
         | Target::HdrPaperWhite
         | Target::HdrPeakNits
         | Target::Fov(_)
