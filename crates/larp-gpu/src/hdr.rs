@@ -282,6 +282,11 @@ pub(crate) fn set_plane_color_space(color_space: u32) {
     PLANE_COLOR_SPACE.store(color_space, Ordering::Relaxed);
 }
 
+/// Whether the scene plane of the title's last present is HDR10 (PQ).
+pub(crate) fn scene_pq() -> bool {
+    PLANE_COLOR_SPACE.load(Ordering::Relaxed) == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020.0 as u32
+}
+
 /// What the display can do and does about HDR.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DisplayHdr {

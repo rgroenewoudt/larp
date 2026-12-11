@@ -1697,7 +1697,7 @@ impl Presenting {
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size
-            && !crate::planes::exposure_active()
+            && !crate::planes::scene_drawn(!pictures.over.is_empty())
             && crate::planes::aspect_viewport(size).is_none();
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
@@ -1720,12 +1720,9 @@ impl Presenting {
                 }
                 if !whole || !pictures.over.is_empty() {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                    if !whole {
-                        crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
-                    }
-                    for (plane, viewed) in &pictures.over {
-                        crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
-                    }
+                    let scene = (!whole).then_some((source, DXGI_FORMAT(pictures.made_for.2)));
+                    let laid: Vec<_> = pictures.over.iter().map(|(plane, viewed)| (plane, *viewed)).collect();
+                    crate::planes::record_planes(host, list, &back, size, format, scene, &laid);
                 }
                 if crate::overlay::shown() {
                     to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
